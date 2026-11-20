@@ -741,10 +741,10 @@ public class WorkflowDAO {
         + " WHERE workflow_status.workflow_uuid = ?";
   }
 
-  public static void checkWorkflow(DbContext ctx, String workflowId, @Nullable String ownerXid)
-      throws SQLException {
+  public static DatabaseTime checkWorkflow(
+      DbContext ctx, String workflowId, @Nullable String ownerXid) throws SQLException {
     try (var conn = ctx.getConnection()) {
-      checkWorkflow(conn, ctx.schema(), workflowId, ownerXid);
+      return checkWorkflow(conn, ctx.schema(), workflowId, ownerXid);
     }
   }
 
@@ -755,21 +755,27 @@ public class WorkflowDAO {
    * <p>The read takes no lock, so it does not replace the {@link #checkOwner} a write makes. It
    * stops an execution that has lost the workflow before it runs a step or keeps waiting, rather
    * than at the write that follows.
+   *
+   * @return the database's clock, read by the same statement, for a step that sets or waits for a
+   *     time on it
    */
-  public static void checkWorkflow(
+  public static DatabaseTime checkWorkflow(
       Connection conn, String schema, String workflowId, @Nullable String ownerXid)
       throws SQLException {
     var sql =
         """
-        SELECT status, owner_xid FROM "%s".workflow_status WHERE workflow_uuid = ?
+        SELECT status, owner_xid, %s AS db_now FROM "%s".workflow_status WHERE workflow_uuid = ?
         """
-            .formatted(Objects.requireNonNull(schema));
+            .formatted(SystemDatabase.CLOCK_TIMESTAMP_EPOCH_MS, Objects.requireNonNull(schema));
     WorkflowState workflowState = null;
     String currentOwner = null;
+    DatabaseTime clock = null;
     try (var stmt = conn.prepareStatement(sql)) {
       stmt.setString(1, Objects.requireNonNull(workflowId));
       try (var rs = stmt.executeQuery()) {
         if (rs.next()) {
+          // Read first, so the reading is paired with the monotonic clock as the row arrives.
+          clock = DatabaseTime.read(rs, "db_now");
           workflowState = WorkflowState.valueOf(rs.getString("status"));
           currentOwner = rs.getString("owner_xid");
         }
@@ -786,6 +792,7 @@ public class WorkflowDAO {
     if (ownerXid != null && !ownerXid.equals(currentOwner)) {
       throw DBOSWorkflowExecutionConflictException.notOwned(workflowId);
     }
+    return clock;
   }
 
   /**

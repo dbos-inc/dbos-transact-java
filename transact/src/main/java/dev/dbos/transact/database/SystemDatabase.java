@@ -48,6 +48,7 @@ import java.util.*;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
 import java.util.function.Predicate;
 
@@ -880,15 +881,17 @@ public class SystemDatabase implements AutoCloseable {
    * The database's clock in epoch milliseconds, for inlining into SQL. The workflow_status and
    * queues times that executors compare with each other are stamped and compared on this clock:
    * created_at, updated_at, completed_at, started_at_epoch_ms, the rate-limit window, a workflow's
-   * deadline, and the release of a delayed workflow. Executors sharing a system database would
-   * otherwise write those rows on as many clocks as there are hosts, and FIFO order, rate limits,
-   * timeouts, delays and retention would all inherit the skew between them. Where an executor acts
-   * on a deadline itself, it measures the time left from a {@link DatabaseTime} reading with its
-   * monotonic clock.
+   * deadline, and the release of a delayed workflow. So are a durable sleep's wake time and a
+   * recv's or getEvent's timeout, which a recovering executor replays, and the stamps of the steps
+   * that record them, set from a {@link DatabaseTime} reading. Executors sharing a system database
+   * would otherwise write those rows on as many clocks as there are hosts, and FIFO order, rate
+   * limits, timeouts, delays and retention would all inherit the skew between them. Where an
+   * executor acts on a deadline itself, it measures the time left from a {@link DatabaseTime}
+   * reading with its monotonic clock.
    *
-   * <p>Times that only the writing executor reads stay on the JVM's clock: step timings and the
-   * durable sleep, recv and getEvent timeouts. So, for now, do the end of a relative delay, which
-   * the enqueuing JVM resolves, and debounce deadlines.
+   * <p>Times that only the writing executor reads stay on the JVM's clock: other steps' timings.
+   * So, for now, do the end of a relative delay, which the enqueuing JVM resolves, and debounce
+   * deadlines.
    *
    * <p>now() is the transaction's start time on Postgres and CockroachDB alike, so every statement
    * in one transaction reads the same value. It matches the column defaults, which is what keeps a
@@ -912,8 +915,10 @@ public class SystemDatabase implements AutoCloseable {
    * The database's clock in epoch milliseconds as the statement evaluates it, for a {@link
    * DatabaseTime} reading. Unlike {@link #NOW_EPOCH_MS}, which is the transaction's start, it
    * includes the time the statement spent before returning, such as a wait on a lock, so a deadline
-   * measured from the reading is not pushed out by that wait. Never stamped into a row: rows take
-   * {@link #NOW_EPOCH_MS}, so one transaction's stamps agree.
+   * measured from the reading is not pushed out by that wait. Never inlined as a row's stamp: rows
+   * take {@link #NOW_EPOCH_MS}, so one transaction's stamps agree. A reading's value is recorded
+   * where a step's time is set from it: a durable sleep's wake time, a recv's or getEvent's
+   * deadline, and the stamps of those steps.
    */
   public static final String CLOCK_TIMESTAMP_EPOCH_MS =
       "(EXTRACT(epoch FROM clock_timestamp()) * 1000.0)::bigint";
@@ -1611,6 +1616,8 @@ public class SystemDatabase implements AutoCloseable {
       String topic,
       Duration timeout,
       String ownerXid) {
+    // Outside the retry, so every attempt measures the timeout from the first one's reading.
+    var firstReading = new AtomicReference<DatabaseTime>();
     return dbRetry(
         () ->
             NotificationsDAO.recv(
@@ -1622,7 +1629,8 @@ public class SystemDatabase implements AutoCloseable {
                 topic,
                 notificationRecheckInterval(),
                 createSubscription,
-                ownerXid));
+                ownerXid,
+                firstReading));
   }
 
   public void setEvent(
@@ -1642,6 +1650,8 @@ public class SystemDatabase implements AutoCloseable {
   }
 
   public Object getEvent(String targetId, String key, Duration timeout, GetEventCaller caller) {
+    // Outside the retry, so every attempt measures the timeout from the first one's reading.
+    var firstReading = new AtomicReference<DatabaseTime>();
     return dbRetry(
         () ->
             NotificationsDAO.getEvent(
@@ -1651,7 +1661,8 @@ public class SystemDatabase implements AutoCloseable {
                 timeout,
                 caller,
                 notificationRecheckInterval(),
-                createSubscription));
+                createSubscription,
+                firstReading));
   }
 
   /** Whether this system database is CockroachDB. */
@@ -1667,21 +1678,31 @@ public class SystemDatabase implements AutoCloseable {
   /** The instant a recv's timeout runs out, recorded the first time and read back by a replay. */
   public Instant recvDeadline(
       String workflowId, int timeoutStepId, Duration timeout, String ownerXid) {
+    var firstReading = new AtomicReference<DatabaseTime>();
     return dbRetryIncludingSerializationError(
         "recvDeadline",
-        () -> StepsDAO.durableDeadline(ctx, workflowId, timeoutStepId, timeout, ownerXid));
+        () ->
+            StepsDAO.durableDeadline(
+                    ctx, workflowId, timeoutStepId, timeout, ownerXid, firstReading)
+                .at());
   }
 
   /** The instant a sleep ends, recorded the first time and read back by a replay. */
   public Instant sleepEnd(String workflowId, int functionId, Duration duration, String ownerXid) {
+    var firstReading = new AtomicReference<DatabaseTime>();
     return dbRetryIncludingSerializationError(
         "sleepEnd",
-        () -> StepsDAO.durableSleepEndTime(ctx, workflowId, functionId, duration, ownerXid));
+        () ->
+            StepsDAO.durableSleepEndTime(
+                    ctx, workflowId, functionId, duration, ownerXid, firstReading)
+                .at());
   }
 
   public void sleep(String workflowId, int functionId, Duration duration, String ownerXid) {
+    var firstReading = new AtomicReference<DatabaseTime>();
     dbRetryIncludingSerializationError(
-        "sleep", () -> StepsDAO.sleep(ctx, workflowId, functionId, duration, ownerXid));
+        "sleep",
+        () -> StepsDAO.sleep(ctx, workflowId, functionId, duration, ownerXid, firstReading));
   }
 
   public void cancelWorkflows(List<String> workflowIds, boolean cancelChildren) {

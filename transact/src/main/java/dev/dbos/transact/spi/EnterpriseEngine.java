@@ -264,7 +264,7 @@ public interface EnterpriseEngine {
    * @param timeoutStepId the step ID the recv's timeout is recorded under
    * @param timeout how long the recv waits
    * @param ownerXid the token of the execution making the call, which must still own the workflow
-   * @return the deadline, on this JVM's clock for now
+   * @return the deadline, on the database's clock
    */
   Instant recvDeadline(String workflowId, int timeoutStepId, Duration timeout, String ownerXid);
 
@@ -277,7 +277,7 @@ public interface EnterpriseEngine {
    * @param functionId the step ID the sleep is recorded under
    * @param duration how long the sleep lasts
    * @param ownerXid the token of the execution making the call, which must still own the workflow
-   * @return the end of the sleep, on this JVM's clock for now
+   * @return the end of the sleep, on the database's clock
    */
   Instant sleepEnd(String workflowId, int functionId, Duration duration, String ownerXid);
 

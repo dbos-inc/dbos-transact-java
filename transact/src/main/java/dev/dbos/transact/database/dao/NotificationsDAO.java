@@ -3,7 +3,9 @@ package dev.dbos.transact.database.dao;
 import static java.util.stream.Collectors.joining;
 
 import dev.dbos.transact.Constants;
+import dev.dbos.transact.database.DatabaseTime;
 import dev.dbos.transact.database.DbContext;
+import dev.dbos.transact.database.DurableDeadline;
 import dev.dbos.transact.database.GetEventCaller;
 import dev.dbos.transact.database.SendCaller;
 import dev.dbos.transact.database.SqlTransaction;
@@ -37,6 +39,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
 
 import org.jspecify.annotations.NonNull;
@@ -293,7 +296,8 @@ public class NotificationsDAO {
       String topic,
       Duration dbPollingInterval,
       Function<SignalKey, Subscription> createSubscription,
-      String ownerXid)
+      String ownerXid,
+      AtomicReference<DatabaseTime> firstReading)
       throws SQLException {
 
     if (Objects.requireNonNull(workflowId).isEmpty()) {
@@ -317,7 +321,6 @@ public class NotificationsDAO {
     logger.debug(
         "Running recv, workflowId: {}, stepId: {}, topic: {}", workflowId, stepId, recvTopic);
 
-    var startTime = System.currentTimeMillis();
     var messageKey = new SignalKey.Message(workflowId, recvTopic);
     var selectSql =
         """
@@ -326,7 +329,12 @@ public class NotificationsDAO {
         """
             .formatted(ctx.schema());
 
-    var timeoutAt = StepsDAO.durableDeadline(ctx, workflowId, timeoutStepId, timeout, ownerXid);
+    // The deadline is on the database's clock, and so is the time left until it, measured from the
+    // reading the deadline came with. The step's stamps come from that reading too.
+    var deadline =
+        StepsDAO.durableDeadline(ctx, workflowId, timeoutStepId, timeout, ownerXid, firstReading);
+    var clock = deadline.clock();
+    var startTime = clock.epochMs();
     while (true) {
       ctx.checkClosed();
       try (var messageSignal = createSubscription.apply(messageKey)) {
@@ -344,12 +352,11 @@ public class NotificationsDAO {
           WorkflowDAO.checkWorkflow(conn, ctx.schema(), workflowId, ownerXid);
         }
 
-        var duration = Duration.between(Instant.now(), timeoutAt);
+        var duration = deadline.remaining();
         if (duration.isNegative() || duration.isZero()) {
           var output = SerializationUtil.serializeValue(null, null, ctx.serializer());
           var stepResult = StepResult.ofOutput(workflowId, stepId, stepName, output);
-          StepsDAO.recordStepResult(
-              ctx, stepResult, startTime, System.currentTimeMillis(), ownerXid);
+          StepsDAO.recordStepResult(ctx, stepResult, startTime, clock.nowEpochMs(), ownerXid);
           return null;
         }
 
@@ -429,7 +436,7 @@ public class NotificationsDAO {
                             null,
                             serialization);
                     StepsDAO.recordStepResult(
-                        ctx, conn, output, startTime, System.currentTimeMillis(), ownerXid);
+                        ctx, conn, output, startTime, clock.nowEpochMs(), ownerXid);
 
                     return deserializedMessage;
                   }));
@@ -592,7 +599,8 @@ public class NotificationsDAO {
       Duration timeout,
       @Nullable GetEventCaller caller,
       Duration dbPollingInterval,
-      Function<SignalKey, Subscription> notificationRegistry)
+      Function<SignalKey, Subscription> notificationRegistry,
+      AtomicReference<DatabaseTime> firstReading)
       throws SQLException {
 
     if (Objects.requireNonNull(workflowId).isEmpty()) {
@@ -621,14 +629,33 @@ public class NotificationsDAO {
           key);
     }
 
-    var startTime = System.currentTimeMillis();
     var eventKey = new SignalKey.Event(workflowId, key);
-    var timeoutAt =
-        caller != null
-            ? StepsDAO.durableDeadline(
-                ctx, caller.workflowId(), caller.timeoutStepId(), timeout, caller.ownerXid())
-            // Held at the largest instant, as inside a workflow, rather than overflowing.
-            : Instant.ofEpochMilli(StepsDAO.deadlineEpochMs(System.currentTimeMillis(), timeout));
+    DurableDeadline deadline;
+    if (caller != null) {
+      // On the database's clock, as recv's is; the step's stamps come from the same reading.
+      deadline =
+          StepsDAO.durableDeadline(
+              ctx,
+              caller.workflowId(),
+              caller.timeoutStepId(),
+              timeout,
+              caller.ownerXid(),
+              firstReading);
+    } else {
+      // Outside a workflow nothing is recorded or shared, so this JVM's clock stands in for the
+      // database's. Held at the largest instant, as inside a workflow, rather than overflowing.
+      var clock =
+          firstReading.updateAndGet(
+              first ->
+                  first != null
+                      ? first
+                      : new DatabaseTime(System.currentTimeMillis(), System.nanoTime()));
+      deadline =
+          new DurableDeadline(
+              Instant.ofEpochMilli(StepsDAO.deadlineEpochMs(clock.epochMs(), timeout)), clock);
+    }
+    var clock = deadline.clock();
+    var startTime = clock.epochMs();
     GetEventResult result = null;
 
     while (true) {
@@ -648,7 +675,7 @@ public class NotificationsDAO {
           }
         }
 
-        var duration = Duration.between(Instant.now(), timeoutAt);
+        var duration = deadline.remaining();
         if (duration.isNegative() || duration.isZero()) {
           var serialized = SerializationUtil.serializeValue(null, null, ctx.serializer());
           result = new GetEventResult(serialized.serializedValue(), serialized.serialization());
@@ -675,8 +702,7 @@ public class NotificationsDAO {
               null,
               null,
               result.serialization());
-      StepsDAO.recordStepResult(
-          ctx, stepResult, startTime, System.currentTimeMillis(), caller.ownerXid());
+      StepsDAO.recordStepResult(ctx, stepResult, startTime, clock.nowEpochMs(), caller.ownerXid());
     }
 
     return SerializationUtil.deserializeValue(

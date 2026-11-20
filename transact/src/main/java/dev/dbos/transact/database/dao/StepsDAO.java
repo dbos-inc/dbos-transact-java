@@ -1,6 +1,8 @@
 package dev.dbos.transact.database.dao;
 
+import dev.dbos.transact.database.DatabaseTime;
 import dev.dbos.transact.database.DbContext;
+import dev.dbos.transact.database.DurableDeadline;
 import dev.dbos.transact.database.SqlTransaction;
 import dev.dbos.transact.database.SystemDatabase;
 import dev.dbos.transact.exceptions.*;
@@ -17,6 +19,7 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
+import java.util.concurrent.atomic.AtomicReference;
 
 import org.jspecify.annotations.Nullable;
 import org.slf4j.Logger;
@@ -143,8 +146,23 @@ public class StepsDAO {
       String stepName,
       @Nullable String ownerXid)
       throws SQLException {
+    return checkStepResultAt(conn, schema, workflowId, stepId, stepName, ownerXid).step();
+  }
 
-    WorkflowDAO.checkWorkflow(conn, schema, workflowId, ownerXid);
+  /** A step's recorded result, or null if none, and the database's clock when it was looked up. */
+  record RecordedStep(@Nullable StepResult step, DatabaseTime clock) {}
+
+  /** As {@link #checkStepResult}, also returning the database's clock, read by the same check. */
+  static RecordedStep checkStepResultAt(
+      Connection conn,
+      String schema,
+      String workflowId,
+      int stepId,
+      String stepName,
+      @Nullable String ownerXid)
+      throws SQLException {
+
+    var clock = WorkflowDAO.checkWorkflow(conn, schema, workflowId, ownerXid);
 
     String sql =
         """
@@ -171,14 +189,14 @@ public class StepsDAO {
     }
 
     if (result == null) {
-      return null;
+      return new RecordedStep(null, clock);
     }
 
     if (!Objects.equals(stepName, result.stepName())) {
       throw new DBOSUnexpectedStepException(workflowId, stepId, stepName, result.stepName());
     }
 
-    return result;
+    return new RecordedStep(result, clock);
   }
 
   public static List<StepInfo> listWorkflowSteps(
@@ -288,11 +306,16 @@ public class StepsDAO {
   }
 
   public static void sleep(
-      DbContext ctx, String workflowUuid, int functionId, Duration duration, String ownerXid)
+      DbContext ctx,
+      String workflowUuid,
+      int functionId,
+      Duration duration,
+      String ownerXid,
+      AtomicReference<DatabaseTime> firstReading)
       throws SQLException {
-    var endTime = durableSleepEndTime(ctx, workflowUuid, functionId, duration, ownerXid);
-    var sleepDuration = Duration.between(Instant.now(), endTime);
-    logger.debug("Sleeping until {} (duration {})", endTime, sleepDuration);
+    var wake = durableSleepEndTime(ctx, workflowUuid, functionId, duration, ownerXid, firstReading);
+    var sleepDuration = wake.remaining();
+    logger.debug("Sleeping until {} (duration {})", wake.at(), sleepDuration);
     if (sleepDuration.isNegative() || sleepDuration.isZero()) {
       return;
     }
@@ -399,15 +422,21 @@ public class StepsDAO {
 
   /**
    * A durable sleep's wake time, recorded at {@code functionId} so a replay wakes at the same
-   * instant. A wake time past the largest instant epoch milliseconds can hold is refused with an
-   * {@link IllegalArgumentException}, and the refusal is recorded in its place: whether the sum
-   * fits depends on the clock, so a replay throws what the first run recorded rather than deciding
-   * again against a later clock.
+   * instant. It is set on the database's clock, which every executor shares, and returned with a
+   * reading of that clock to wait against. A wake time past the largest instant epoch milliseconds
+   * can hold is refused with an {@link IllegalArgumentException}, and the refusal is recorded in
+   * its place: whether the sum fits depends on the clock, so a replay throws what the first run
+   * recorded rather than deciding again against a later clock.
    */
-  public static Instant durableSleepEndTime(
-      DbContext ctx, String workflowUuid, int functionId, Duration duration, String ownerXid)
+  public static DurableDeadline durableSleepEndTime(
+      DbContext ctx,
+      String workflowUuid,
+      int functionId,
+      Duration duration,
+      String ownerXid,
+      AtomicReference<DatabaseTime> firstReading)
       throws SQLException {
-    return durableEndTime(ctx, workflowUuid, functionId, duration, ownerXid, true);
+    return durableEndTime(ctx, workflowUuid, functionId, duration, ownerXid, true, firstReading);
   }
 
   /**
@@ -415,10 +444,15 @@ public class StepsDAO {
    * deadline too far out to store is one that never elapses, which is what the caller asked for, so
    * it is held at the largest instant rather than refused. See {@link #deadlineEpochMs}.
    */
-  public static Instant durableDeadline(
-      DbContext ctx, String workflowUuid, int functionId, Duration timeout, String ownerXid)
+  public static DurableDeadline durableDeadline(
+      DbContext ctx,
+      String workflowUuid,
+      int functionId,
+      Duration timeout,
+      String ownerXid,
+      AtomicReference<DatabaseTime> firstReading)
       throws SQLException {
-    return durableEndTime(ctx, workflowUuid, functionId, timeout, ownerXid, false);
+    return durableEndTime(ctx, workflowUuid, functionId, timeout, ownerXid, false, firstReading);
   }
 
   /**
@@ -433,26 +467,32 @@ public class StepsDAO {
     }
   }
 
-  private static Instant durableEndTime(
+  private static DurableDeadline durableEndTime(
       DbContext ctx,
       String workflowUuid,
       int functionId,
       Duration duration,
       String ownerXid,
-      boolean isSleep)
+      boolean isSleep,
+      AtomicReference<DatabaseTime> firstReading)
       throws SQLException {
 
     DBOSSerializer serializer = ctx.serializer();
     Objects.requireNonNull(ctx.schema());
-    var startTime = System.currentTimeMillis();
     String functionName = "DBOS.sleep";
 
-    StepResult recordedOutput;
-
+    // One reading serves the whole call: the wake time is set from it on a first run, and the wait
+    // is measured from it on a first run and a replay alike. The first attempt's reading also
+    // serves every retry, held in firstReading, so an attempt that failed before recording does
+    // not push the wake time out by the retries' backoff. It stays valid across attempts, as it is
+    // carried forward on the monotonic clock.
+    RecordedStep recorded;
     try (var conn = ctx.getConnection()) {
-      recordedOutput =
-          checkStepResult(conn, ctx.schema(), workflowUuid, functionId, functionName, ownerXid);
+      recorded =
+          checkStepResultAt(conn, ctx.schema(), workflowUuid, functionId, functionName, ownerXid);
     }
+    var clock = firstReading.updateAndGet(first -> first != null ? first : recorded.clock());
+    var recordedOutput = recorded.step();
 
     if (recordedOutput != null) {
       logger.debug(
@@ -474,7 +514,7 @@ public class StepsDAO {
           SerializationUtil.deserializeValue(
               recordedOutput.output(), recordedOutput.serialization(), serializer);
       if (deserialized instanceof Long durationLong) {
-        return Instant.ofEpochMilli(durationLong);
+        return new DurableDeadline(Instant.ofEpochMilli(durationLong), clock);
       } else {
         throw new IllegalStateException("Recorded sleep timeout is not a number: " + deserialized);
       }
@@ -482,7 +522,7 @@ public class StepsDAO {
       logger.debug(
           "Running sleep, workflow {}, id: {}, duration: {}", workflowUuid, functionId, duration);
 
-      var now = System.currentTimeMillis();
+      var now = clock.epochMs();
       long endTime;
       if (isSleep) {
         try {
@@ -508,8 +548,8 @@ public class StepsDAO {
                   serializedError.serializedValue(),
                   null,
                   serializedError.serialization()),
-              startTime,
-              System.currentTimeMillis(),
+              now,
+              clock.nowEpochMs(),
               ownerXid);
           throw refusal;
         }
@@ -533,8 +573,8 @@ public class StepsDAO {
       // workflow never recorded.
       // A sleep completes at its wake time. A deadline only bounds a wait, and may be held at the
       // largest instant, so it is stamped with the time it was recorded.
-      recordStepResult(ctx, output, startTime, isSleep ? endTime : now, ownerXid);
-      return Instant.ofEpochMilli(endTime);
+      recordStepResult(ctx, output, now, isSleep ? endTime : now, ownerXid);
+      return new DurableDeadline(Instant.ofEpochMilli(endTime), clock);
     }
   }
 }
