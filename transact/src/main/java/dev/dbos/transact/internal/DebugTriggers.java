@@ -76,6 +76,11 @@ public final class DebugTriggers {
   // "DEBUG_TRIGGER_WORKFLOW_ENQUEUE";
   public static final String DEBUG_TRIGGER_STEP_COMMIT = "DEBUG_TRIGGER_STEP_COMMIT";
   public static final String DEBUG_TRIGGER_INITWF_COMMIT = "DEBUG_TRIGGER_INITWF_COMMIT";
+  // Before a durable sleep's wake time or a recv's or getEvent's deadline is first recorded. A
+  // prefix: the trigger's name is this followed by the workflow ID, so tests running at once each
+  // trip only their own workflow's.
+  public static final String DEBUG_TRIGGER_DURABLE_END_TIME_RECORD =
+      "DEBUG_TRIGGER_DURABLE_END_TIME_RECORD:";
   // Inside a debouncer's takeover transaction, after it cancels a stranded debouncer workflow and
   // before it creates the promised workflow.
   public static final String DEBUG_TRIGGER_DEBOUNCE_TAKEOVER = "DEBUG_TRIGGER_DEBOUNCE_TAKEOVER";

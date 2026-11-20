@@ -9,13 +9,16 @@ import static org.junit.jupiter.api.Assumptions.assumeFalse;
 import dev.dbos.transact.DBOS;
 import dev.dbos.transact.StartWorkflowOptions;
 import dev.dbos.transact.exceptions.DBOSAwaitedWorkflowCancelledException;
+import dev.dbos.transact.internal.DebugTriggers;
 import dev.dbos.transact.json.SerializationUtil;
 import dev.dbos.transact.utils.DBUtils;
 import dev.dbos.transact.utils.PgContainer;
 
 import java.sql.SQLException;
+import java.sql.SQLTransientException;
 import java.time.Duration;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Supplier;
 
 import com.zaxxer.hikari.HikariDataSource;
@@ -413,5 +416,86 @@ public class DatabaseClockTest {
     rerecordInstant(id, READ_DEADLINE_STEP);
 
     assertEquals("timed out", forkAndWait(id, READ_DEADLINE_STEP + 1));
+  }
+
+  /** How long the first attempt to record an instant stalls before it fails. */
+  private static final long STALL_MS = 1_000;
+
+  /**
+   * Makes the first attempt to record {@code workflowId}'s wake time or deadline stall for {@link
+   * #STALL_MS} and then fail with a transient error, before anything is recorded, so it is retried
+   * after a backoff.
+   */
+  private static void failFirstRecording(String workflowId) {
+    var stalled = new AtomicBoolean();
+    DebugTriggers.setDebugTrigger(
+        DebugTriggers.DEBUG_TRIGGER_DURABLE_END_TIME_RECORD + workflowId,
+        new DebugTriggers.DebugAction()
+            .setCallback(
+                () -> {
+                  if (stalled.compareAndSet(false, true)) {
+                    try {
+                      Thread.sleep(STALL_MS);
+                    } catch (InterruptedException e) {
+                      Thread.currentThread().interrupt();
+                    }
+                  }
+                })
+            .setSqlExceptionToThrow(new SQLTransientException("injected before recording")));
+  }
+
+  /**
+   * Runs {@code wait} with its first recording failed as {@link #failFirstRecording} fails it, and
+   * checks that the instant recorded at {@code step} was set from the first attempt's reading: the
+   * stall and the retry's backoff do not push it out, and the wait ends {@link #WAIT_MS} after it
+   * began.
+   */
+  private void retryKeepsTheFirstReading(String workflowId, int step, Supplier<String> wait)
+      throws Exception {
+    failFirstRecording(workflowId);
+    try {
+      long before = databaseNowMs();
+      long start = System.nanoTime();
+      wait.get();
+      long elapsedMs = Duration.ofNanos(System.nanoTime() - start).toMillis();
+
+      // Set from a later reading, it would be the stall and at least half the first backoff later.
+      assertBetween(
+          before + WAIT_MS, before + WAIT_MS + 800, recordedInstant(workflowId, step), "instant");
+      assertBetween(WAIT_MS - 1_000, WAIT_MS + 1_000, elapsedMs, "waited ms");
+    } finally {
+      DebugTriggers.clearDebugTrigger(
+          DebugTriggers.DEBUG_TRIGGER_DURABLE_END_TIME_RECORD + workflowId);
+    }
+  }
+
+  @ParameterizedTest
+  @ValueSource(ints = {1})
+  void aRetriedSleepKeepsTheFirstAttemptsWakeTime(int skewHours) throws Exception {
+    launchSkewed(skewHours);
+    var id = UUID.randomUUID().toString();
+
+    retryKeepsTheFirstReading(
+        id,
+        SLEEP_STEP,
+        () ->
+            dbos.<String, RuntimeException>startWorkflow(
+                    () -> proxy.sleeper(WAIT_MS), new StartWorkflowOptions(id))
+                .getResult());
+  }
+
+  @ParameterizedTest
+  @ValueSource(ints = {1})
+  void aRetriedRecvKeepsTheFirstAttemptsDeadline(int skewHours) throws Exception {
+    launchSkewed(skewHours);
+    var id = UUID.randomUUID().toString();
+
+    retryKeepsTheFirstReading(
+        id,
+        READ_DEADLINE_STEP,
+        () ->
+            dbos.<String, RuntimeException>startWorkflow(
+                    () -> proxy.receiver(WAIT_MS), new StartWorkflowOptions(id))
+                .getResult());
   }
 }

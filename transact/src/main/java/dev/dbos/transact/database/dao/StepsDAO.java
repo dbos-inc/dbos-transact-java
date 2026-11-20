@@ -573,6 +573,8 @@ public class StepsDAO {
       // workflow never recorded.
       // A sleep completes at its wake time. A deadline only bounds a wait, and may be held at the
       // largest instant, so it is stamped with the time it was recorded.
+      DebugTriggers.debugTriggerPoint(
+          DebugTriggers.DEBUG_TRIGGER_DURABLE_END_TIME_RECORD + workflowUuid);
       recordStepResult(ctx, output, now, isSleep ? endTime : now, ownerXid);
       return new DurableDeadline(Instant.ofEpochMilli(endTime), clock);
     }
