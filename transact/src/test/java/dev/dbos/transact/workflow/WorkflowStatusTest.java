@@ -29,6 +29,13 @@ class WorkflowStatusTest {
         WorkflowStatus.class.getDeclaredConstructor(
             Arrays.stream(components).map(RecordComponent::getType).toArray(Class<?>[]::new));
     Object[] none = new Object[components.length];
+    // UNKNOWN, so that unknownStatus, which only an UNKNOWN status may carry, can be set on its
+    // own.
+    for (int i = 0; i < components.length; i++) {
+      if (components[i].getName().equals("status")) {
+        none[i] = WorkflowState.UNKNOWN;
+      }
+    }
     WorkflowStatus base = ctor.newInstance(none);
 
     for (int i = 0; i < components.length; i++) {
