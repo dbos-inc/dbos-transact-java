@@ -211,6 +211,75 @@ class UnknownWorkflowStatusTest {
         JsonUtility.fromJson(
             "{\"workflowId\":\"wf\",\"status\":\"%s\"}".formatted(NEWER), WorkflowStatus.class);
     assertEquals(WorkflowState.UNKNOWN, newer.status());
+    assertNull(newer.unknownStatus());
+  }
+
+  @Test
+  void jsonFromEarlierVersionsReadsAsTheStatusItNames() {
+    // 1.3 wrote a known status alone.
+    var earlier =
+        JsonUtility.fromJson("{\"workflowId\":\"wf\",\"status\":\"ERROR\"}", WorkflowStatus.class);
+    assertEquals(WorkflowState.ERROR, earlier.status());
+    assertNull(earlier.unknownStatus());
+
+    // Builds before unknownStatus wrote the stored status beside it as statusValue, which reads
+    // as an unknown property and is ignored.
+    var withStatusValue =
+        JsonUtility.fromJson(
+            "{\"workflowId\":\"wf\",\"status\":\"ERROR\",\"statusValue\":\"ERROR\"}",
+            WorkflowStatus.class);
+    assertEquals(WorkflowState.ERROR, withStatusValue.status());
+    assertNull(withStatusValue.unknownStatus());
+
+    // The 1.3 constructor gives no unknownStatus.
+    var fromTheEarlierConstructor =
+        new WorkflowStatus(
+            "wf",
+            WorkflowState.ERROR,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null);
+    assertNull(fromTheEarlierConstructor.unknownStatus());
+  }
+
+  @Test
+  void jsonNamingAKnownStatusAsUnknownDoesNotRead() {
+    assertThrows(
+        RuntimeException.class,
+        () ->
+            JsonUtility.fromJson(
+                "{\"workflowId\":\"wf\",\"status\":\"ERROR\",\"unknownStatus\":\"ERROR\"}",
+                WorkflowStatus.class));
   }
 
   private static List<String> ids(List<WorkflowStatus> statuses) {

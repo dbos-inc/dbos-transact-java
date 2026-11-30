@@ -18,12 +18,13 @@ public enum WorkflowState {
   SUSPENDED,
   /**
    * A status this version of DBOS Transact does not know, such as one a newer version wrote. It is
-   * never written: a workflow whose status reads as {@code UNKNOWN} keeps its stored status. This
-   * version can't tell whether such a workflow is in flight or finished, so it is neither
-   * {@linkplain #isActive active} nor {@linkplain #isTerminal terminal}: anything waiting for the
-   * workflow to finish keeps waiting, and only a cancel or resume writes over its status. That is a
-   * cancel or resume of the workflow itself, a cancel of a parent that takes its children with it,
-   * or the cancel at its deadline by the executor running it.
+   * never stored: a workflow whose status reads as {@code UNKNOWN} keeps its stored status, which
+   * {@link WorkflowStatus#unknownStatus} names. This version can't tell whether such a workflow is
+   * in flight or finished, so it is neither {@linkplain #isActive active} nor {@linkplain
+   * #isTerminal terminal}: anything waiting for the workflow to finish keeps waiting, and only a
+   * cancel or resume writes over its status. That is a cancel or resume of the workflow itself, a
+   * cancel of a parent that takes its children with it, or the cancel at its deadline by the
+   * executor running it.
    */
   UNKNOWN;
 

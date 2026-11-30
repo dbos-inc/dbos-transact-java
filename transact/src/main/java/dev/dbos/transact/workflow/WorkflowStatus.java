@@ -95,7 +95,8 @@ public record WorkflowStatus(
     /**
      * The status as stored, when {@code status} is {@link WorkflowState#UNKNOWN}: one this version
      * does not know, such as one a newer version wrote. Null for every other status, and when the
-     * status that {@code UNKNOWN} stands for is not known either.
+     * status that {@code UNKNOWN} stands for is not known either. A version must leave it null for
+     * a status it knows: JSON that names a known status here does not read on this version.
      */
     @Nullable String unknownStatus) {
 
