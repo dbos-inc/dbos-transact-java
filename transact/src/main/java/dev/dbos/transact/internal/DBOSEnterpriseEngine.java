@@ -197,12 +197,12 @@ public final class DBOSEnterpriseEngine implements EnterpriseEngine {
   @Override
   public Instant recvDeadline(
       String workflowId, int timeoutStepId, Duration timeout, String ownerXid) {
-    return systemDatabase.recvDeadline(workflowId, timeoutStepId, timeout, ownerXid);
+    return systemDatabase.recvDeadline(workflowId, timeoutStepId, timeout, ownerXid).at();
   }
 
   @Override
   public Instant sleepEnd(String workflowId, int functionId, Duration duration, String ownerXid) {
-    return systemDatabase.sleepEnd(workflowId, functionId, duration, ownerXid);
+    return systemDatabase.sleepEnd(workflowId, functionId, duration, ownerXid).at();
   }
 
   @Override
