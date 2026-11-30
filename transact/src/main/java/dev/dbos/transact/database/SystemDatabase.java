@@ -1515,7 +1515,8 @@ public class SystemDatabase implements AutoCloseable {
         () -> {
           try (Connection connection = ctx.getConnection()) {
             return StepsDAO.checkStepResult(
-                connection, ctx.schema(), workflowId, functionId, functionName, ownerXid);
+                    connection, ctx.schema(), workflowId, functionId, functionName, ownerXid)
+                .step();
           }
         });
   }

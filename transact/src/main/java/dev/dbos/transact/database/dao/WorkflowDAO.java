@@ -967,12 +967,13 @@ public class WorkflowDAO {
             if (caller != null) {
               var prev =
                   StepsDAO.checkStepResult(
-                      c,
-                      ctx.schema(),
-                      caller.workflowId(),
-                      caller.stepId(),
-                      caller.stepName(),
-                      caller.ownerXid());
+                          c,
+                          ctx.schema(),
+                          caller.workflowId(),
+                          caller.stepId(),
+                          caller.stepName(),
+                          caller.ownerXid())
+                      .step();
               if (prev != null) {
                 return prev.toResult(ctx.serializer());
               }
@@ -1129,12 +1130,13 @@ public class WorkflowDAO {
             if (caller != null) {
               var prev =
                   StepsDAO.checkStepResult(
-                      c,
-                      ctx.schema(),
-                      caller.workflowId(),
-                      caller.stepId(),
-                      caller.stepName(),
-                      caller.ownerXid());
+                          c,
+                          ctx.schema(),
+                          caller.workflowId(),
+                          caller.stepId(),
+                          caller.stepName(),
+                          caller.ownerXid())
+                      .step();
               if (prev != null) {
                 return prev.toResult(ctx.serializer());
               }

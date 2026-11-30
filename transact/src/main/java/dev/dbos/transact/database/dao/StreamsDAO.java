@@ -61,7 +61,8 @@ public class StreamsDAO {
           conn -> {
             StepResult recordedOutput =
                 StepsDAO.checkStepResult(
-                    conn, ctx.schema(), workflowId, functionId, functionName, ownerXid);
+                        conn, ctx.schema(), workflowId, functionId, functionName, ownerXid)
+                    .step();
 
             if (recordedOutput != null) {
               logger.debug("Replaying writeStream, id: {}, key: {}", functionId, key);

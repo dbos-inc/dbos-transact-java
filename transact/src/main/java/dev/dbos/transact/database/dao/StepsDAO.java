@@ -121,7 +121,7 @@ public class StepsDAO {
     }
   }
 
-  static StepResult checkStepResult(
+  static RecordedStep checkStepResult(
       DbContext ctx,
       String workflowId,
       int functionId,
@@ -133,27 +133,16 @@ public class StepsDAO {
     }
   }
 
-  /**
-   * The step recorded at {@code stepId}, or null if none. Given an {@code ownerXid}, fails with
-   * {@link dev.dbos.transact.exceptions.DBOSWorkflowExecutionConflictException} once that execution
-   * no longer owns the workflow, so it stops before running the step.
-   */
-  public static StepResult checkStepResult(
-      Connection conn,
-      String schema,
-      String workflowId,
-      int stepId,
-      String stepName,
-      @Nullable String ownerXid)
-      throws SQLException {
-    return checkStepResultAt(conn, schema, workflowId, stepId, stepName, ownerXid).step();
-  }
-
   /** A step's recorded result, or null if none, and the database's clock when it was looked up. */
-  record RecordedStep(@Nullable StepResult step, DatabaseTime clock) {}
+  public record RecordedStep(@Nullable StepResult step, DatabaseTime clock) {}
 
-  /** As {@link #checkStepResult}, also returning the database's clock, read by the same check. */
-  static RecordedStep checkStepResultAt(
+  /**
+   * The step recorded at {@code stepId}, if any, with a reading of the database's clock taken by
+   * the same check. Given an {@code ownerXid}, fails with {@link
+   * dev.dbos.transact.exceptions.DBOSWorkflowExecutionConflictException} once that execution no
+   * longer owns the workflow, so it stops before running the step.
+   */
+  public static RecordedStep checkStepResult(
       Connection conn,
       String schema,
       String workflowId,
@@ -467,7 +456,7 @@ public class StepsDAO {
     RecordedStep recorded;
     try (var conn = ctx.getConnection()) {
       recorded =
-          checkStepResultAt(conn, ctx.schema(), workflowUuid, functionId, functionName, ownerXid);
+          checkStepResult(conn, ctx.schema(), workflowUuid, functionId, functionName, ownerXid);
     }
     var clock = firstReading.updateAndGet(first -> first != null ? first : recorded.clock());
     var recordedOutput = recorded.step();

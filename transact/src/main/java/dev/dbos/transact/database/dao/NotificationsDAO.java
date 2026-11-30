@@ -137,12 +137,13 @@ public class NotificationsDAO {
             if (caller instanceof SendCaller.FromWorkflow step) {
               StepResult recorded =
                   StepsDAO.checkStepResult(
-                      conn,
-                      ctx.schema(),
-                      step.workflowId(),
-                      step.stepId(),
-                      functionName,
-                      step.ownerXid());
+                          conn,
+                          ctx.schema(),
+                          step.workflowId(),
+                          step.stepId(),
+                          functionName,
+                          step.ownerXid())
+                      .step();
               if (recorded != null) {
                 logger.debug(
                     "Replaying sendBulk, workflowId: {}, stepId: {}",
@@ -279,7 +280,7 @@ public class NotificationsDAO {
    */
   public static Optional<RecordedRecv> recordedRecv(
       DbContext ctx, String workflowId, int stepId, String ownerXid) throws SQLException {
-    var result = StepsDAO.checkStepResult(ctx, workflowId, stepId, "DBOS.recv", ownerXid);
+    var result = StepsDAO.checkStepResult(ctx, workflowId, stepId, "DBOS.recv", ownerXid).step();
     if (result == null) {
       return Optional.empty();
     }
@@ -308,7 +309,7 @@ public class NotificationsDAO {
     var stepName = "DBOS.recv";
     final var recvTopic = Objects.requireNonNullElse(topic, Constants.DBOS_NULL_TOPIC);
 
-    var result = StepsDAO.checkStepResult(ctx, workflowId, stepId, stepName, ownerXid);
+    var result = StepsDAO.checkStepResult(ctx, workflowId, stepId, stepName, ownerXid).step();
     if (result != null) {
       logger.debug(
           "Replaying recv, workflowId: {}, stepId: {}, topic: {}", workflowId, stepId, recvTopic);
@@ -514,7 +515,8 @@ public class NotificationsDAO {
               if (asStep) {
                 var recordedOutput =
                     StepsDAO.checkStepResult(
-                        conn, ctx.schema(), workflowId, functionId, functionName, ownerXid);
+                            conn, ctx.schema(), workflowId, functionId, functionName, ownerXid)
+                        .step();
                 if (recordedOutput != null) {
                   logger.debug(
                       "Replaying setEvent, workflow: {}, step: {}, key: {}",
@@ -613,7 +615,8 @@ public class NotificationsDAO {
     if (caller != null) {
       var prevResult =
           StepsDAO.checkStepResult(
-              ctx, caller.workflowId(), caller.stepId(), stepName, caller.ownerXid());
+                  ctx, caller.workflowId(), caller.stepId(), stepName, caller.ownerXid())
+              .step();
       if (prevResult != null) {
         logger.debug(
             "Replaying getEvent, workflowId: {}, stepId: {}, key: {}",
