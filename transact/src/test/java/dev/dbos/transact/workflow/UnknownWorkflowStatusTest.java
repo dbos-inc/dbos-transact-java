@@ -2,6 +2,7 @@ package dev.dbos.transact.workflow;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -91,11 +92,32 @@ class UnknownWorkflowStatusTest {
   void listsAndReadsAWorkflowWithAnUnknownStatus() throws Exception {
     var workflowId = workflowWithNewerStatus();
 
-    assertEquals(WorkflowState.UNKNOWN, dbos.getWorkflowStatus(workflowId).orElseThrow().status());
+    var status = dbos.getWorkflowStatus(workflowId).orElseThrow();
+    assertEquals(WorkflowState.UNKNOWN, status.status());
+    assertEquals(NEWER, status.unknownStatus());
 
     var listed = dbos.listWorkflows(new ListWorkflowsInput().withWorkflowIds(workflowId));
     assertEquals(1, listed.size());
     assertEquals(WorkflowState.UNKNOWN, listed.get(0).status());
+    assertEquals(NEWER, listed.get(0).unknownStatus());
+
+    // A status this version knows has no unknownStatus.
+    try (var _o = new WorkflowOptions("known-status").setContext()) {
+      proxy.work();
+    }
+    assertNull(dbos.getWorkflowStatus("known-status").orElseThrow().unknownStatus());
+  }
+
+  @Test
+  void onlyAnUnknownStatusCarriesUnknownStatus() {
+    var builder = new WorkflowStatusBuilder("wf");
+    assertEquals(NEWER, builder.status(NEWER).build().unknownStatus());
+    assertNull(builder.status(WorkflowState.SUCCESS).build().unknownStatus());
+    // UNKNOWN without the status it stands for is allowed: whoever built it did not know either.
+    assertNull(builder.status(WorkflowState.UNKNOWN).build().unknownStatus());
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> builder.status(WorkflowState.SUCCESS).unknownStatus(NEWER).build());
   }
 
   @Test
@@ -199,12 +221,14 @@ class UnknownWorkflowStatusTest {
 
     var tree = JsonUtility.MAPPER.valueToTree(status);
     assertEquals("UNKNOWN", tree.get("status").asString());
+    assertEquals(NEWER, tree.get("unknownStatus").asString());
     assertEquals(status, JsonUtility.fromJson(JsonUtility.toJson(status), WorkflowStatus.class));
 
     var serialized = DBOSJavaSerializer.INSTANCE.serialize(status);
     assertEquals(status, DBOSJavaSerializer.INSTANCE.deserialize(serialized));
 
-    // JSON naming a status this version does not know reads as UNKNOWN.
+    // JSON naming a status this version does not know reads as UNKNOWN, without the name, as
+    // JSON from before unknownStatus carries none.
     var newer =
         JsonUtility.fromJson(
             "{\"workflowId\":\"wf\",\"status\":\"%s\"}".formatted(NEWER), WorkflowStatus.class);

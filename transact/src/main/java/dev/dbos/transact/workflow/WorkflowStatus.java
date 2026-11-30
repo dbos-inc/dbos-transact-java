@@ -6,6 +6,7 @@ import java.util.List;
 import java.util.Map;
 
 import com.fasterxml.jackson.annotation.JsonIgnore;
+import org.jspecify.annotations.Nullable;
 
 /**
  * Represents the status and metadata of a workflow execution. Contains information such as workflow
@@ -16,7 +17,7 @@ public record WorkflowStatus(
     String workflowId,
     /**
      * Current state of the workflow: {@link WorkflowState#UNKNOWN} for a stored status this version
-     * does not know.
+     * does not know, which {@link #unknownStatus} then names.
      */
     WorkflowState status,
     /** Name of the workflow. */
@@ -90,7 +91,101 @@ public record WorkflowStatus(
      */
     Boolean isDebounced,
     /** The latest a debounced workflow's delay may be extended to, or null for no cap. */
-    Instant debounceDeadline) {
+    Instant debounceDeadline,
+    /**
+     * The status as stored, when {@code status} is {@link WorkflowState#UNKNOWN}: one this version
+     * does not know, such as one a newer version wrote. Null for every other status, and when the
+     * status that {@code UNKNOWN} stands for is not known either.
+     */
+    @Nullable String unknownStatus) {
+
+  /**
+   * @throws IllegalArgumentException if {@code unknownStatus} is set and {@code status} is not
+   *     {@link WorkflowState#UNKNOWN}
+   */
+  public WorkflowStatus {
+    if (unknownStatus != null && status != WorkflowState.UNKNOWN) {
+      throw new IllegalArgumentException(
+          "Workflow %s: unknownStatus %s is only for an UNKNOWN status, not %s"
+              .formatted(workflowId, unknownStatus, status));
+    }
+  }
+
+  /** Constructs a status with no {@code unknownStatus}, as 1.3 did. */
+  public WorkflowStatus(
+      String workflowId,
+      WorkflowState status,
+      String workflowName,
+      String className,
+      String instanceName,
+      String authenticatedUser,
+      String assumedRole,
+      List<String> authenticatedRoles,
+      Object[] input,
+      Object output,
+      ErrorResult error,
+      String executorId,
+      Instant createdAt,
+      Instant updatedAt,
+      String appVersion,
+      String appId,
+      Integer recoveryAttempts,
+      String queueName,
+      Duration timeout,
+      Instant deadline,
+      Instant startedAt,
+      String deduplicationId,
+      Integer priority,
+      String queuePartitionKey,
+      String forkedFrom,
+      String parentWorkflowId,
+      Boolean wasForkedFrom,
+      Instant delayUntil,
+      Instant completedAt,
+      String serialization,
+      Map<String, Object> attributes,
+      String scheduleName,
+      String applicationName,
+      Boolean isDebounced,
+      Instant debounceDeadline) {
+    this(
+        workflowId,
+        status,
+        workflowName,
+        className,
+        instanceName,
+        authenticatedUser,
+        assumedRole,
+        authenticatedRoles,
+        input,
+        output,
+        error,
+        executorId,
+        createdAt,
+        updatedAt,
+        appVersion,
+        appId,
+        recoveryAttempts,
+        queueName,
+        timeout,
+        deadline,
+        startedAt,
+        deduplicationId,
+        priority,
+        queuePartitionKey,
+        forkedFrom,
+        parentWorkflowId,
+        wasForkedFrom,
+        delayUntil,
+        completedAt,
+        serialization,
+        attributes,
+        scheduleName,
+        applicationName,
+        isDebounced,
+        debounceDeadline,
+        null);
+  }
 
   @JsonIgnore
   public Long timeoutMs() {
@@ -181,7 +276,8 @@ public record WorkflowStatus(
         && java.util.Objects.equals(scheduleName, that.scheduleName)
         && java.util.Objects.equals(applicationName, that.applicationName)
         && java.util.Objects.equals(isDebounced, that.isDebounced)
-        && java.util.Objects.equals(debounceDeadline, that.debounceDeadline);
+        && java.util.Objects.equals(debounceDeadline, that.debounceDeadline)
+        && java.util.Objects.equals(unknownStatus, that.unknownStatus);
   }
 
   /**
@@ -227,6 +323,7 @@ public record WorkflowStatus(
         scheduleName,
         applicationName,
         isDebounced,
-        debounceDeadline);
+        debounceDeadline,
+        unknownStatus);
   }
 }

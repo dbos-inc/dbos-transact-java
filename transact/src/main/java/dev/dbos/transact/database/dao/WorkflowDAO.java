@@ -1722,6 +1722,8 @@ public class WorkflowDAO {
   private static WorkflowStatus resultsToWorkflowStatus(
       ResultSet rs, boolean loadInput, boolean loadOutput, DBOSSerializer serializer)
       throws SQLException {
+    String storedStatus = rs.getString("status");
+    WorkflowState state = WorkflowState.fromStatusValue(storedStatus);
     String authenticatedRolesJson = rs.getString("authenticated_roles");
     String attributesJson = rs.getString("attributes");
     String serializedInput = loadInput ? rs.getString("inputs") : null;
@@ -1734,7 +1736,7 @@ public class WorkflowDAO {
     WorkflowStatus info =
         new WorkflowStatus(
             rs.getString("workflow_uuid"),
-            WorkflowState.fromStatusValue(rs.getString("status")),
+            state,
             rs.getString("name"),
             rs.getString("class_name"),
             rs.getString("config_name"),
@@ -1778,7 +1780,8 @@ public class WorkflowDAO {
             rs.getString("schedule_name"),
             rs.getString("application_name"),
             rs.getBoolean("is_debounced"),
-            SystemDatabase.toInstant(rs.getObject("debounce_deadline_epoch_ms", Long.class)));
+            SystemDatabase.toInstant(rs.getObject("debounce_deadline_epoch_ms", Long.class)),
+            state == WorkflowState.UNKNOWN ? storedStatus : null);
     return info;
   }
 
