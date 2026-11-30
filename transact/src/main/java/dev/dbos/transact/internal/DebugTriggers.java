@@ -81,6 +81,10 @@ public final class DebugTriggers {
   // trip only their own workflow's.
   public static final String DEBUG_TRIGGER_DURABLE_END_TIME_RECORD =
       "DEBUG_TRIGGER_DURABLE_END_TIME_RECORD:";
+  // After a durable sleep's or deadline's clock reading is taken, before its recorded step is
+  // looked up. A prefix, as DEBUG_TRIGGER_DURABLE_END_TIME_RECORD is.
+  public static final String DEBUG_TRIGGER_DURABLE_END_TIME_LOOKUP =
+      "DEBUG_TRIGGER_DURABLE_END_TIME_LOOKUP:";
   // Inside a debouncer's takeover transaction, after it cancels a stranded debouncer workflow and
   // before it creates the promised workflow.
   public static final String DEBUG_TRIGGER_DEBOUNCE_TAKEOVER = "DEBUG_TRIGGER_DEBOUNCE_TAKEOVER";

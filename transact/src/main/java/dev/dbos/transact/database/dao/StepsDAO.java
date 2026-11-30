@@ -121,7 +121,7 @@ public class StepsDAO {
     }
   }
 
-  static RecordedStep checkStepResult(
+  static @Nullable StepResult checkStepResult(
       DbContext ctx,
       String workflowId,
       int functionId,
@@ -133,16 +133,12 @@ public class StepsDAO {
     }
   }
 
-  /** A step's recorded result, or null if none, and the database's clock when it was looked up. */
-  public record RecordedStep(@Nullable StepResult step, DatabaseTime clock) {}
-
   /**
-   * The step recorded at {@code stepId}, if any, with a reading of the database's clock taken by
-   * the same check. Given an {@code ownerXid}, fails with {@link
-   * dev.dbos.transact.exceptions.DBOSWorkflowExecutionConflictException} once that execution no
-   * longer owns the workflow, so it stops before running the step.
+   * The step recorded at {@code stepId}, or null if none. Given an {@code ownerXid}, fails with
+   * {@link dev.dbos.transact.exceptions.DBOSWorkflowExecutionConflictException} once that execution
+   * no longer owns the workflow, so it stops before running the step.
    */
-  public static RecordedStep checkStepResult(
+  public static @Nullable StepResult checkStepResult(
       Connection conn,
       String schema,
       String workflowId,
@@ -150,9 +146,14 @@ public class StepsDAO {
       String stepName,
       @Nullable String ownerXid)
       throws SQLException {
+    WorkflowDAO.checkWorkflow(conn, schema, workflowId, ownerXid);
+    return recordedStep(conn, schema, workflowId, stepId, stepName);
+  }
 
-    var clock = WorkflowDAO.checkWorkflow(conn, schema, workflowId, ownerXid);
-
+  /** The step recorded at {@code stepId}, or null if none, without checking the workflow. */
+  private static @Nullable StepResult recordedStep(
+      Connection conn, String schema, String workflowId, int stepId, String stepName)
+      throws SQLException {
     String sql =
         """
           SELECT output, error, function_name, serialization
@@ -178,14 +179,14 @@ public class StepsDAO {
     }
 
     if (result == null) {
-      return new RecordedStep(null, clock);
+      return null;
     }
 
     if (!Objects.equals(stepName, result.stepName())) {
       throw new DBOSUnexpectedStepException(workflowId, stepId, stepName, result.stepName());
     }
 
-    return new RecordedStep(result, clock);
+    return result;
   }
 
   public static List<StepInfo> listWorkflowSteps(
@@ -450,16 +451,18 @@ public class StepsDAO {
 
     // One reading serves the whole call: the wake time is set from it on a first run, and the wait
     // is measured from it on a first run and a replay alike. The first attempt's reading also
-    // serves every retry, held in firstReading, so an attempt that failed before recording does
-    // not push the wake time out by the retries' backoff. It stays valid across attempts, as it is
-    // carried forward on the monotonic clock.
-    RecordedStep recorded;
+    // serves every retry, held in firstReading as soon as it is taken, so an attempt that failed
+    // after it does not push the wake time out by the retries' backoff. It stays valid across
+    // attempts, as it is carried forward on the monotonic clock.
+    DatabaseTime clock;
+    StepResult recordedOutput;
     try (var conn = ctx.getConnection()) {
-      recorded =
-          checkStepResult(conn, ctx.schema(), workflowUuid, functionId, functionName, ownerXid);
+      var reading = WorkflowDAO.checkWorkflow(conn, ctx.schema(), workflowUuid, ownerXid);
+      clock = firstReading.updateAndGet(first -> first != null ? first : reading);
+      DebugTriggers.debugTriggerPoint(
+          DebugTriggers.DEBUG_TRIGGER_DURABLE_END_TIME_LOOKUP + workflowUuid);
+      recordedOutput = recordedStep(conn, ctx.schema(), workflowUuid, functionId, functionName);
     }
-    var clock = firstReading.updateAndGet(first -> first != null ? first : recorded.clock());
-    var recordedOutput = recorded.step();
 
     if (recordedOutput != null) {
       logger.debug(

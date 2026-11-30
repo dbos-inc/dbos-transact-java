@@ -453,13 +453,13 @@ public class DatabaseClockTest {
 
   /**
    * Makes the first attempt to record {@code workflowId}'s wake time or deadline stall for {@link
-   * #STALL_MS} and then fail with a transient error, before anything is recorded, so it is retried
-   * after a backoff.
+   * #STALL_MS} at the trigger point {@code triggerPrefix} names, and then fail with a transient
+   * error, before anything is recorded, so it is retried after a backoff.
    */
-  private static void failFirstRecording(String workflowId) {
+  private static void failFirstRecording(String triggerPrefix, String workflowId) {
     var stalled = new AtomicBoolean();
     DebugTriggers.setDebugTrigger(
-        DebugTriggers.DEBUG_TRIGGER_DURABLE_END_TIME_RECORD + workflowId,
+        triggerPrefix + workflowId,
         new DebugTriggers.DebugAction()
             .setCallback(
                 () -> {
@@ -475,14 +475,14 @@ public class DatabaseClockTest {
   }
 
   /**
-   * Runs {@code wait} with its first recording failed as {@link #failFirstRecording} fails it, and
-   * checks that the instant recorded at {@code step} was set from the first attempt's reading: the
-   * stall and the retry's backoff do not push it out, and the wait ends {@link #WAIT_MS} after it
-   * began.
+   * Runs {@code wait} with its first recording failed at {@code triggerPrefix} as {@link
+   * #failFirstRecording} fails it, and checks that the instant recorded at {@code step} was set
+   * from the first attempt's reading: the stall and the retry's backoff do not push it out, and the
+   * wait ends {@link #WAIT_MS} after it began.
    */
-  private void retryKeepsTheFirstReading(String workflowId, int step, Supplier<String> wait)
-      throws Exception {
-    failFirstRecording(workflowId);
+  private void retryKeepsTheFirstReading(
+      String triggerPrefix, String workflowId, int step, Supplier<String> wait) throws Exception {
+    failFirstRecording(triggerPrefix, workflowId);
     try {
       long before = databaseNowMs();
       long start = System.nanoTime();
@@ -498,8 +498,7 @@ public class DatabaseClockTest {
           "instant");
       assertBetween(WAIT_MS - 1_000, WAIT_MS + 1_000, elapsedMs, "waited ms");
     } finally {
-      DebugTriggers.clearDebugTrigger(
-          DebugTriggers.DEBUG_TRIGGER_DURABLE_END_TIME_RECORD + workflowId);
+      DebugTriggers.clearDebugTrigger(triggerPrefix + workflowId);
     }
   }
 
@@ -510,6 +509,25 @@ public class DatabaseClockTest {
     var id = UUID.randomUUID().toString();
 
     retryKeepsTheFirstReading(
+        DebugTriggers.DEBUG_TRIGGER_DURABLE_END_TIME_RECORD,
+        id,
+        SLEEP_STEP,
+        () ->
+            dbos.<String, RuntimeException>startWorkflow(
+                    () -> proxy.sleeper(WAIT_MS), new StartWorkflowOptions(id))
+                .getResult());
+  }
+
+  @ParameterizedTest
+  @ValueSource(ints = {1})
+  void aSleepRetriedAfterItsReadingKeepsTheFirstAttemptsWakeTime(int skewHours) throws Exception {
+    launchSkewed(skewHours);
+    var id = UUID.randomUUID().toString();
+
+    // Fails between the reading and the lookup of the recorded step, so the reading must be kept
+    // as soon as it is taken, not once the lookup returns.
+    retryKeepsTheFirstReading(
+        DebugTriggers.DEBUG_TRIGGER_DURABLE_END_TIME_LOOKUP,
         id,
         SLEEP_STEP,
         () ->
@@ -525,6 +543,7 @@ public class DatabaseClockTest {
     var id = UUID.randomUUID().toString();
 
     retryKeepsTheFirstReading(
+        DebugTriggers.DEBUG_TRIGGER_DURABLE_END_TIME_RECORD,
         id,
         READ_DEADLINE_STEP,
         () ->
