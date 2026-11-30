@@ -1070,6 +1070,20 @@ public class DBOS implements AutoCloseable {
     return resumeWorkflows(workflowIds, null);
   }
 
+  /**
+   * Recover the PENDING workflows of the given executors, of every application version, by
+   * re-enqueueing them.
+   *
+   * @param executorIds IDs of the executors whose workflows to recover; must not be null
+   * @return Handles to the recovered workflows
+   * @throws IllegalStateException if called before DBOS is launched, or from within a workflow or
+   *     step
+   */
+  public @NonNull List<WorkflowHandle<Object, Exception>> recoverWorkflows(
+      @NonNull List<String> executorIds) {
+    return ensureLaunched("recoverWorkflows").recoverWorkflows(executorIds);
+  }
+
   /***
    *
    * Cancel the workflow. After this function is called, the next step (not the

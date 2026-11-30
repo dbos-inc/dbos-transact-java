@@ -1719,6 +1719,16 @@ public class DBOSExecutor implements AutoCloseable {
     return workflowId;
   }
 
+  public List<WorkflowHandle<Object, Exception>> recoverWorkflows(List<String> executorIds) {
+    if (DBOSContextHolder.get().isInWorkflow()) {
+      throw new IllegalStateException(
+          "DBOS.recoverWorkflows cannot be called from within a workflow or step");
+    }
+    return recoverPendingWorkflows(executorIds).stream()
+        .map(this::<Object, Exception>retrieveWorkflow)
+        .toList();
+  }
+
   /**
    * The format a schedule's runs are recorded in: the application's own serializer, named
    * explicitly so that no path promotes the workflow's declared one over it. A schedule fires
