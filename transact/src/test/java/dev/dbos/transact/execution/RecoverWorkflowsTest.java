@@ -162,4 +162,98 @@ class RecoverWorkflowsTest {
       assertEquals(2, app.impl().count);
     }
   }
+
+  @Test
+  void recoverWorkflowsAnyVersion() throws Exception {
+    var queueName = "recover-any-version";
+    var config = pgContainer.dbosConfig();
+    var wfid = UUID.randomUUID().toString();
+
+    try (var app = launch(config.withAppVersion("v1"))) {
+      app.dbos()
+          .registerQueue(
+              queueName,
+              new QueueOptions().withConcurrency(1),
+              QueueConflictResolution.ALWAYS_UPDATE);
+      var handle =
+          app.dbos()
+              .startWorkflow(
+                  () -> app.wf().target("v1"), new StartWorkflowOptions(wfid).withQueue(queueName));
+      assertEquals("v1", handle.getResult());
+    }
+    markPending(dataSource, wfid, "dead-executor");
+
+    // A v2 process recovers the dead executor's v1 workflow, freeing the queue's only slot
+    try (var app = launch(config.withAppVersion("v2"))) {
+      var dbos = app.dbos();
+      dbos.registerQueue(
+          queueName, new QueueOptions().withConcurrency(1), QueueConflictResolution.ALWAYS_UPDATE);
+      var sysdb = DBOSTestAccess.getSystemDatabase(dbos);
+      assertEquals(1, sysdb.countPendingQueueWorkflows(queueName));
+      var handles = dbos.recoverWorkflows(List.of("dead-executor"));
+      assertEquals(List.of(wfid), handles.stream().map(WorkflowHandle::workflowId).toList());
+      assertEquals(0, sysdb.countPendingQueueWorkflows(queueName));
+
+      // v2 runs its own work but skips the older v1 workflow ahead of it
+      var v2Handle =
+          dbos.startWorkflow(
+              () -> app.wf().target("v2"), new StartWorkflowOptions().withQueue(queueName));
+      assertEquals("v2", v2Handle.getResult());
+      var stat = dbos.getWorkflowStatus(wfid).orElseThrow();
+      assertEquals(WorkflowState.ENQUEUED, stat.status());
+      assertEquals("v1", stat.appVersion());
+    }
+
+    // A v1 process runs it
+    try (var app = launch(config.withAppVersion("v1"))) {
+      app.dbos()
+          .registerQueue(
+              queueName,
+              new QueueOptions().withConcurrency(1),
+              QueueConflictResolution.ALWAYS_UPDATE);
+      assertEquals("v1", app.dbos().retrieveWorkflow(wfid).getResult());
+    }
+  }
+
+  @Test
+  void recoveryAppVersion() throws Exception {
+    var executorId = "recovery-appversion-executor";
+    var config = pgContainer.dbosConfig().withExecutorId(executorId);
+    var wfid = UUID.randomUUID().toString();
+
+    try (var app = launch(config.withAppVersion("v1"))) {
+      try (var id = new WorkflowOptions(wfid).setContext()) {
+        assertEquals("x", app.wf().target("x"));
+      }
+    }
+    markPending(dataSource, wfid, executorId);
+
+    try (var app = launch(config.withAppVersion("v2"))) {
+      var dbos = app.dbos();
+
+      // Recovery at launch covers only its own version, so the old workflow is still pending
+      var pending = DBUtils.getWorkflowRow(dataSource, wfid);
+      assertEquals(WorkflowState.PENDING.name(), pending.status());
+      assertEquals(executorId, pending.executorId());
+
+      // The recovery Conductor and the admin endpoint run re-enqueues it on its own version,
+      // which this process does not run
+      var recovered =
+          DBOSTestAccess.getDbosExecutor(dbos).recoverPendingWorkflows(List.of(executorId));
+      assertEquals(List.of(wfid), recovered);
+      var requeued = dbos.getWorkflowStatus(wfid).orElseThrow();
+      assertEquals(WorkflowState.ENQUEUED, requeued.status());
+      assertEquals("v1", requeued.appVersion());
+
+      // And so does Conductor's entry point
+      markPending(dataSource, wfid, executorId);
+      var engine =
+          new DBOSEnterpriseEngine(
+              DBOSTestAccess.getDbosExecutor(dbos), DBOSTestAccess.getSystemDatabase(dbos));
+      engine.recoverPendingWorkflows(List.of(executorId));
+      requeued = dbos.getWorkflowStatus(wfid).orElseThrow();
+      assertEquals(WorkflowState.ENQUEUED, requeued.status());
+      assertEquals("v1", requeued.appVersion());
+    }
+  }
 }

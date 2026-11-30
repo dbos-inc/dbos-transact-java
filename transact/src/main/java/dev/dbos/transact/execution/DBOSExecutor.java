@@ -397,7 +397,7 @@ public class DBOSExecutor implements AutoCloseable {
       if (dbosCloud || config.conductorKey() != null) {
         logger.debug("Skipping executor self recovery: recovery is managed by Conductor");
       } else {
-        recoverPendingWorkflows(List.of(executorId()));
+        recoverPendingWorkflows(List.of(executorId()), appVersion);
       }
 
       queueService = new QueueService(this, systemDatabase);
@@ -1883,16 +1883,19 @@ public class DBOSExecutor implements AutoCloseable {
   // AdminServer / Conductor methods
 
   /**
-   * Returns the given executors' abandoned workflows to their queues, and reports which moved.
+   * Returns the given executors' abandoned workflows to their queues, on every application version,
+   * and reports which moved.
    *
    * <p>Recovery re-enqueues rather than executing in this process, so every recovered workflow
    * starts through the queue's atomic ENQUEUED -> PENDING claim. That handoff admits exactly one
    * runner, which is what makes a duplicate recovery request cost nothing, and it lets the whole
    * fleet share a backlog instead of leaving it to the one executor that found it.
-   *
-   * <p>Workflow IDs rather than handles, because this process may run none of them.
    */
   public List<String> recoverPendingWorkflows(List<String> executorIds) {
+    return recoverPendingWorkflows(executorIds, null);
+  }
+
+  List<String> recoverPendingWorkflows(List<String> executorIds, @Nullable String version) {
     Objects.requireNonNull(executorIds);
 
     var recovered =
