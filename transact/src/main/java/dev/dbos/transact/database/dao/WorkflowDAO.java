@@ -919,16 +919,14 @@ public class WorkflowDAO {
         if (!rs.next()) {
           return null;
         }
-        String statusValue = rs.getString("status");
         return new DeduplicationHolder(
             rs.getString("workflow_uuid"),
             rs.getString("application_name"),
             rs.getString("name"),
             rs.getString("class_name"),
             rs.getString("config_name"),
-            WorkflowState.fromStatusValue(statusValue),
-            rs.getBoolean("is_debounced"),
-            statusValue);
+            WorkflowState.fromStatusValue(rs.getString("status")),
+            rs.getBoolean("is_debounced"));
       }
     }
   }
@@ -1717,7 +1715,8 @@ public class WorkflowDAO {
   private static WorkflowStatus resultsToWorkflowStatus(
       ResultSet rs, boolean loadInput, boolean loadOutput, DBOSSerializer serializer)
       throws SQLException {
-    String statusValue = rs.getString("status");
+    String storedStatus = rs.getString("status");
+    WorkflowState state = WorkflowState.fromStatusValue(storedStatus);
     String authenticatedRolesJson = rs.getString("authenticated_roles");
     String attributesJson = rs.getString("attributes");
     String serializedInput = loadInput ? rs.getString("inputs") : null;
@@ -1730,7 +1729,7 @@ public class WorkflowDAO {
     WorkflowStatus info =
         new WorkflowStatus(
             rs.getString("workflow_uuid"),
-            WorkflowState.fromStatusValue(statusValue),
+            state,
             rs.getString("name"),
             rs.getString("class_name"),
             rs.getString("config_name"),
@@ -1775,7 +1774,7 @@ public class WorkflowDAO {
             rs.getString("application_name"),
             rs.getBoolean("is_debounced"),
             SystemDatabase.toInstant(rs.getObject("debounce_deadline_epoch_ms", Long.class)),
-            statusValue);
+            state == WorkflowState.UNKNOWN ? storedStatus : null);
     return info;
   }
 

@@ -261,24 +261,11 @@ public class DebouncerHolderTest {
 
   @Test
   void aHolderKeepsTheStatusItWasRecordedWith() {
-    // A known status carries its own name.
-    assertEquals(
-        "DELAYED",
-        new DeduplicationHolder("wf-7", null, null, null, null, WorkflowState.DELAYED, true)
-            .statusValue());
-
-    // One this version does not know replays as UNKNOWN, as the run that recorded it saw it, with
-    // the stored value beside it, through either serializer.
+    // A status this version does not know replays as UNKNOWN, as the run that recorded it saw it,
+    // through either serializer.
     var holder =
         new DeduplicationHolder(
-            "wf-7",
-            "app-b",
-            "process",
-            "com.example.Impl",
-            "east",
-            WorkflowState.UNKNOWN,
-            true,
-            "SOMETHING_NEWER");
+            "wf-7", "app-b", "process", "com.example.Impl", "east", WorkflowState.UNKNOWN, true);
     for (DBOSSerializer serializer :
         List.of(DBOSPortableSerializer.INSTANCE, DBOSJavaSerializer.INSTANCE)) {
       var recorded =

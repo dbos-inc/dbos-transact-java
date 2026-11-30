@@ -53,7 +53,7 @@ public class WorkflowStatusBuilder {
   private String applicationName;
   private boolean isDebounced;
   private Instant debounceDeadline;
-  private String statusValue;
+  private String unknownStatus;
 
   public WorkflowStatus build() {
     return new WorkflowStatus(
@@ -92,28 +92,28 @@ public class WorkflowStatusBuilder {
         applicationName,
         isDebounced,
         debounceDeadline,
-        statusValue);
+        unknownStatus);
   }
 
   public WorkflowStatusBuilder(String workflowId) {
     this.workflowId = Objects.requireNonNull(workflowId);
   }
 
-  /** Sets the status as stored, which may be one this version does not know. */
+  /** Sets the status as stored, which reads as UNKNOWN if this version does not know it. */
   public WorkflowStatusBuilder status(String status) {
     this.status = WorkflowState.fromStatusValue(status);
-    this.statusValue = status;
+    this.unknownStatus = this.status == WorkflowState.UNKNOWN ? status : null;
     return this;
   }
 
   public WorkflowStatusBuilder status(WorkflowState state) {
     this.status = state;
-    this.statusValue = null;
+    this.unknownStatus = null;
     return this;
   }
 
-  public WorkflowStatusBuilder statusValue(String statusValue) {
-    this.statusValue = statusValue;
+  public WorkflowStatusBuilder unknownStatus(String unknownStatus) {
+    this.unknownStatus = unknownStatus;
     return this;
   }
 

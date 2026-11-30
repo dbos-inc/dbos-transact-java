@@ -477,11 +477,10 @@ public final class DebouncerClient<R> {
   private static DBOSQueueDuplicatedException refuseUnknownHolder(
       DeduplicationHolder holder, String userWorkflowId, String queue, String dedupId) {
     logger.warn(
-        "Debounce key {} is held by workflow {} with status {}, which this version does not know;"
-            + " refusing the debounce",
+        "Debounce key {} is held by workflow {}, whose status this version does not know; refusing"
+            + " the debounce",
         dedupId,
-        holder.workflowId(),
-        holder.statusValue());
+        holder.workflowId());
     return new DBOSQueueDuplicatedException(userWorkflowId, queue, dedupId);
   }
 

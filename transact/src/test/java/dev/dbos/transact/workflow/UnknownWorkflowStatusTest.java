@@ -26,7 +26,7 @@ import org.junit.jupiter.api.Test;
 
 /**
  * A status this version does not know, such as one a newer version wrote, reads as {@link
- * WorkflowState#UNKNOWN} with its stored value, instead of failing the read.
+ * WorkflowState#UNKNOWN} instead of failing the read, and is left as stored.
  */
 class UnknownWorkflowStatusTest {
 
@@ -93,20 +93,30 @@ class UnknownWorkflowStatusTest {
 
     var status = dbos.getWorkflowStatus(workflowId).orElseThrow();
     assertEquals(WorkflowState.UNKNOWN, status.status());
-    assertEquals(NEWER, status.statusValue());
+    assertEquals(NEWER, status.unknownStatus());
 
     var listed = dbos.listWorkflows(new ListWorkflowsInput().withWorkflowIds(workflowId));
     assertEquals(1, listed.size());
     assertEquals(WorkflowState.UNKNOWN, listed.get(0).status());
-    assertEquals(NEWER, listed.get(0).statusValue());
+    assertEquals(NEWER, listed.get(0).unknownStatus());
 
-    // A known status carries its own name.
+    // A status this version knows has no unknownStatus.
     try (var _o = new WorkflowOptions("known-status").setContext()) {
       proxy.work();
     }
-    var known = dbos.getWorkflowStatus("known-status").orElseThrow();
-    assertEquals(WorkflowState.SUCCESS, known.status());
-    assertEquals(WorkflowState.SUCCESS.name(), known.statusValue());
+    assertNull(dbos.getWorkflowStatus("known-status").orElseThrow().unknownStatus());
+  }
+
+  @Test
+  void onlyAnUnknownStatusCarriesUnknownStatus() {
+    var builder = new WorkflowStatusBuilder("wf");
+    assertEquals(NEWER, builder.status(NEWER).build().unknownStatus());
+    assertNull(builder.status(WorkflowState.SUCCESS).build().unknownStatus());
+    // UNKNOWN without the status it stands for is allowed: whoever built it did not know either.
+    assertNull(builder.status(WorkflowState.UNKNOWN).build().unknownStatus());
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> builder.status(WorkflowState.SUCCESS).unknownStatus(NEWER).build());
   }
 
   @Test
@@ -179,60 +189,97 @@ class UnknownWorkflowStatusTest {
     var refused =
         assertThrows(IllegalStateException.class, () -> dbos.rewindWorkflow(workflowId, 0));
     assertTrue(refused.getMessage().contains(workflowId), refused.getMessage());
-    assertEquals(NEWER, dbos.getWorkflowStatus(workflowId).orElseThrow().statusValue());
+    assertEquals(NEWER, DBUtils.getWorkflowRow(dataSource, workflowId).status());
   }
 
   @Test
-  void aStatusAlwaysComesWithAMatchingStatusValue() {
-    var builder = new WorkflowStatusBuilder("wf");
-    assertEquals("SUCCESS", builder.status(WorkflowState.SUCCESS).build().statusValue());
-    assertThrows(
-        IllegalArgumentException.class, () -> builder.status(WorkflowState.UNKNOWN).build());
-    assertThrows(
-        IllegalArgumentException.class,
-        () -> builder.status(WorkflowState.SUCCESS).statusValue("ERROR").build());
-    // UNKNOWN says only that its writer did not know the value; a reader that knows it reads it.
-    var known = builder.status(WorkflowState.UNKNOWN).statusValue("SUCCESS").build();
-    assertEquals(WorkflowState.SUCCESS, known.status());
-    assertEquals("SUCCESS", known.statusValue());
-    assertEquals(
-        NEWER, builder.status(WorkflowState.UNKNOWN).statusValue(NEWER).build().statusValue());
-
-    // A value alone gives the state it names; neither stays neither.
-    assertEquals(
-        WorkflowState.SUCCESS,
-        new WorkflowStatusBuilder("wf").statusValue("SUCCESS").build().status());
-    assertEquals(
-        WorkflowState.UNKNOWN, new WorkflowStatusBuilder("wf").statusValue(NEWER).build().status());
-    var neither = new WorkflowStatusBuilder("wf").build();
-    assertNull(neither.status());
-    assertNull(neither.statusValue());
-  }
-
-  @Test
-  void jsonCarriesTheStoredStatusRatherThanUnknown() {
+  void jsonWritesAnUnknownStatusAsUnknown() {
     var status = new WorkflowStatusBuilder("wf").status(NEWER).build();
     assertEquals(WorkflowState.UNKNOWN, status.status());
 
-    // Plain JSON, as an export writes it: the status field is the stored value, so a version that
-    // knows it reads it as itself.
     var tree = JsonUtility.MAPPER.valueToTree(status);
-    assertEquals(NEWER, tree.get("status").asString());
-    assertEquals(NEWER, tree.get("statusValue").asString());
+    assertEquals("UNKNOWN", tree.get("status").asString());
+    assertEquals(NEWER, tree.get("unknownStatus").asString());
     assertEquals(status, JsonUtility.fromJson(JsonUtility.toJson(status), WorkflowStatus.class));
 
-    // The native serializer, as a recorded step writes it.
     var serialized = DBOSJavaSerializer.INSTANCE.serialize(status);
-    assertFalse(serialized.contains("UNKNOWN"), serialized);
     assertEquals(status, DBOSJavaSerializer.INSTANCE.deserialize(serialized));
 
-    // A known status is written as before, and JSON from before statusValue still reads.
-    var success = new WorkflowStatusBuilder("wf").status(WorkflowState.SUCCESS).build();
-    assertEquals("SUCCESS", JsonUtility.MAPPER.valueToTree(success).get("status").asString());
-    var old =
+    // JSON naming a status this version does not know reads as UNKNOWN, without the name, as
+    // JSON from before unknownStatus carries none.
+    var newer =
+        JsonUtility.fromJson(
+            "{\"workflowId\":\"wf\",\"status\":\"%s\"}".formatted(NEWER), WorkflowStatus.class);
+    assertEquals(WorkflowState.UNKNOWN, newer.status());
+    assertNull(newer.unknownStatus());
+  }
+
+  @Test
+  void jsonFromEarlierVersionsReadsAsTheStatusItNames() {
+    // 1.3 wrote a known status alone.
+    var earlier =
         JsonUtility.fromJson("{\"workflowId\":\"wf\",\"status\":\"ERROR\"}", WorkflowStatus.class);
-    assertEquals(WorkflowState.ERROR, old.status());
-    assertEquals("ERROR", old.statusValue());
+    assertEquals(WorkflowState.ERROR, earlier.status());
+    assertNull(earlier.unknownStatus());
+
+    // Builds before unknownStatus wrote the stored status beside it as statusValue, which reads
+    // as an unknown property and is ignored.
+    var withStatusValue =
+        JsonUtility.fromJson(
+            "{\"workflowId\":\"wf\",\"status\":\"ERROR\",\"statusValue\":\"ERROR\"}",
+            WorkflowStatus.class);
+    assertEquals(WorkflowState.ERROR, withStatusValue.status());
+    assertNull(withStatusValue.unknownStatus());
+
+    // The 1.3 constructor gives no unknownStatus.
+    var fromTheEarlierConstructor =
+        new WorkflowStatus(
+            "wf",
+            WorkflowState.ERROR,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null);
+    assertNull(fromTheEarlierConstructor.unknownStatus());
+  }
+
+  @Test
+  void jsonNamingAKnownStatusAsUnknownDoesNotRead() {
+    assertThrows(
+        RuntimeException.class,
+        () ->
+            JsonUtility.fromJson(
+                "{\"workflowId\":\"wf\",\"status\":\"ERROR\",\"unknownStatus\":\"ERROR\"}",
+                WorkflowStatus.class));
   }
 
   private static List<String> ids(List<WorkflowStatus> statuses) {
