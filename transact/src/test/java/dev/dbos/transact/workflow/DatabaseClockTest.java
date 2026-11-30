@@ -490,8 +490,12 @@ public class DatabaseClockTest {
       long elapsedMs = Duration.ofNanos(System.nanoTime() - start).toMillis();
 
       // Set from a later reading, it would be the stall and at least half the first backoff later.
+      // The slack, just under the stall, also absorbs the workflow's start on a loaded machine.
       assertBetween(
-          before + WAIT_MS, before + WAIT_MS + 800, recordedInstant(workflowId, step), "instant");
+          before + WAIT_MS,
+          before + WAIT_MS + STALL_MS - 50,
+          recordedInstant(workflowId, step),
+          "instant");
       assertBetween(WAIT_MS - 1_000, WAIT_MS + 1_000, elapsedMs, "waited ms");
     } finally {
       DebugTriggers.clearDebugTrigger(
@@ -613,8 +617,13 @@ public class DatabaseClockTest {
       assertTrue(locked.get(), "the row was not locked");
       // The wake time is set from the reading taken before the wait on the lock, and the sleep is
       // measured from that reading, so the wait comes off the sleep rather than being added to it.
+      // Set from a reading after the lock, it would be the lock's hold later. The slack, well under
+      // the hold, also absorbs the workflow's start on a loaded machine.
       assertBetween(
-          before + WAIT_MS, before + WAIT_MS + 800, recordedInstant(id, SLEEP_STEP), "wake time");
+          before + WAIT_MS,
+          before + WAIT_MS + LOCK_MS - 500,
+          recordedInstant(id, SLEEP_STEP),
+          "wake time");
       assertBetween(WAIT_MS - 1_000, WAIT_MS + 1_000, elapsedMs, "waited ms");
     } finally {
       DebugTriggers.clearDebugTrigger(trigger);
