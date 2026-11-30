@@ -1898,15 +1898,18 @@ public class DBOSExecutor implements AutoCloseable {
   List<String> recoverPendingWorkflows(List<String> executorIds, @Nullable String version) {
     Objects.requireNonNull(executorIds);
 
-    var recovered =
-        systemDatabase.reenqueueForRecovery(executorIds, appVersion, Constants.DBOS_INTERNAL_QUEUE);
-    if (recovered.isEmpty()) {
-      logger.info("No workflows to recover from application version {}", appVersion);
-    } else {
-      logger.info(
-          "Recovering {} workflow(s) from application version {}", recovered.size(), appVersion);
+    var byExecutor =
+        systemDatabase.reenqueueForRecovery(executorIds, version, Constants.DBOS_INTERNAL_QUEUE);
+    var from = version == null ? "" : " from application version " + version;
+    for (var id : new LinkedHashSet<>(executorIds)) {
+      var workflowIds = byExecutor.getOrDefault(id, List.of());
+      if (workflowIds.isEmpty()) {
+        logger.info("No workflows to recover for executor {}{}", id, from);
+      } else {
+        logger.info("Recovering {} workflows for executor {}{}", workflowIds.size(), id, from);
+      }
     }
-    return recovered;
+    return byExecutor.values().stream().flatMap(List::stream).toList();
   }
 
   public void globalTimeout(Instant endTime) {

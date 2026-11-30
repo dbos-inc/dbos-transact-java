@@ -256,4 +256,95 @@ class RecoverWorkflowsTest {
       assertEquals("v1", requeued.appVersion());
     }
   }
+
+  @Test
+  void recoverWorkflowsReportsEveryNamedExecutor() throws Exception {
+    try (var app = launch(pgContainer.dbosConfig())) {
+      var dbos = app.dbos();
+      var first = UUID.randomUUID().toString();
+      var second = UUID.randomUUID().toString();
+      try (var id = new WorkflowOptions(first).setContext()) {
+        app.wf().target("1");
+      }
+      try (var id = new WorkflowOptions(second).setContext()) {
+        app.wf().target("2");
+      }
+
+      // Every named executor's workflows are returned, not only the first one's
+      markPending(dataSource, first, "dead-executor-1");
+      markPending(dataSource, second, "dead-executor-2");
+      var handles = dbos.recoverWorkflows(List.of("dead-executor-1", "dead-executor-2"));
+      assertEquals(
+          List.of(first, second).stream().sorted().toList(),
+          handles.stream().map(WorkflowHandle::workflowId).sorted().toList());
+      assertEquals("1", dbos.retrieveWorkflow(first).getResult());
+      assertEquals("2", dbos.retrieveWorkflow(second).getResult());
+
+      // A duplicated executor ID returns each workflow once
+      markPending(dataSource, first, "dead-executor-1");
+      handles = dbos.recoverWorkflows(List.of("dead-executor-1", "dead-executor-1"));
+      assertEquals(List.of(first), handles.stream().map(WorkflowHandle::workflowId).toList());
+      assertEquals("1", dbos.retrieveWorkflow(first).getResult());
+    }
+  }
+
+  @Test
+  void aFailedReenqueueFailsTheCallAndMovesNothing() throws Exception {
+    try (var app = launch(pgContainer.dbosConfig())) {
+      var dbos = app.dbos();
+      var first = UUID.randomUUID().toString();
+      var second = UUID.randomUUID().toString();
+      try (var id = new WorkflowOptions(first).setContext()) {
+        app.wf().target("1");
+      }
+      try (var id = new WorkflowOptions(second).setContext()) {
+        app.wf().target("2");
+      }
+      markPending(dataSource, first, "refused-executor-1");
+      markPending(dataSource, second, "refused-executor-2");
+
+      // The re-enqueue of the second executor's workflow fails in the database
+      try {
+        try (var conn = dataSource.getConnection();
+            var stmt = conn.createStatement()) {
+          stmt.execute(
+              """
+              CREATE OR REPLACE FUNCTION dbos.refuse_recovery() RETURNS trigger AS $$
+              BEGIN
+                IF (NEW).status = 'ENQUEUED' AND (OLD).executor_id = 'refused-executor-2' THEN
+                  RAISE EXCEPTION 'refused by test';
+                END IF;
+                RETURN NEW;
+              END;
+              $$ LANGUAGE plpgsql""");
+          stmt.execute(
+              "CREATE TRIGGER refuse_recovery BEFORE UPDATE ON dbos.workflow_status"
+                  + " FOR EACH ROW EXECUTE FUNCTION dbos.refuse_recovery()");
+        }
+        var thrown =
+            assertThrows(
+                RuntimeException.class,
+                () -> dbos.recoverWorkflows(List.of("refused-executor-1", "refused-executor-2")));
+        var messages = new StringBuilder();
+        for (Throwable t = thrown; t != null; t = t.getCause()) {
+          messages.append(t.getMessage()).append('\n');
+        }
+        assertTrue(messages.toString().contains("refused by test"), messages.toString());
+      } finally {
+        try (var conn = dataSource.getConnection();
+            var stmt = conn.createStatement()) {
+          stmt.execute("DROP TRIGGER IF EXISTS refuse_recovery ON dbos.workflow_status");
+          stmt.execute("DROP FUNCTION IF EXISTS dbos.refuse_recovery()");
+        }
+      }
+
+      // Nothing moved: both rows are still PENDING on their dead executors
+      var firstRow = DBUtils.getWorkflowRow(dataSource, first);
+      assertEquals(WorkflowState.PENDING.name(), firstRow.status());
+      assertEquals("refused-executor-1", firstRow.executorId());
+      var secondRow = DBUtils.getWorkflowRow(dataSource, second);
+      assertEquals(WorkflowState.PENDING.name(), secondRow.status());
+      assertEquals("refused-executor-2", secondRow.executorId());
+    }
+  }
 }

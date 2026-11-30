@@ -833,7 +833,7 @@ public class QueuesDAO {
       throws SQLException {
 
     if (executorIds.isEmpty()) {
-      return List.of();
+      return Map.of();
     }
 
     final String sql =
@@ -852,7 +852,7 @@ public class QueuesDAO {
                 .formatted(ctx.schema(), SystemDatabase.NOW_EPOCH_MS)
             + (appVersion == null ? "" : " AND application_version = ?")
             + ctx.andAppScope()
-            + " RETURNING workflow_uuid";
+            + " RETURNING workflow_uuid, executor_id";
 
     try (Connection connection = ctx.getConnection();
         PreparedStatement stmt = connection.prepareStatement(sql)) {
@@ -867,13 +867,15 @@ public class QueuesDAO {
       }
       ctx.bindAppScope(stmt, index);
 
-      var workflowIds = new ArrayList<String>();
+      var byExecutor = new LinkedHashMap<String, List<String>>();
       try (ResultSet rs = stmt.executeQuery()) {
         while (rs.next()) {
-          workflowIds.add(rs.getString("workflow_uuid"));
+          byExecutor
+              .computeIfAbsent(rs.getString("executor_id"), k -> new ArrayList<>())
+              .add(rs.getString("workflow_uuid"));
         }
       }
-      return workflowIds;
+      return byExecutor;
     }
   }
 
