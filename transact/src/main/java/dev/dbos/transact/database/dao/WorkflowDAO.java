@@ -23,7 +23,6 @@ import dev.dbos.transact.internal.DebugTriggers;
 import dev.dbos.transact.json.DBOSSerializer;
 import dev.dbos.transact.json.JsonUtility;
 import dev.dbos.transact.json.SerializationUtil;
-import dev.dbos.transact.spi.StoredWorkflowStatus;
 import dev.dbos.transact.spi.WorkflowFork;
 import dev.dbos.transact.spi.WorkflowRewind;
 import dev.dbos.transact.workflow.DebounceResult;
@@ -1497,19 +1496,13 @@ public class WorkflowDAO {
 
   public static List<WorkflowStatus> listWorkflows(DbContext ctx, ListWorkflowsInput input)
       throws SQLException {
-    return listStoredWorkflows(ctx, input).stream().map(StoredWorkflowStatus::status).toList();
-  }
-
-  /** As {@link #listWorkflows}, with each workflow's status as stored. */
-  public static List<StoredWorkflowStatus> listStoredWorkflows(
-      DbContext ctx, ListWorkflowsInput input) throws SQLException {
 
     DBOSSerializer serializer = ctx.serializer();
     if (input == null) {
       input = new ListWorkflowsInput();
     }
 
-    List<StoredWorkflowStatus> workflows = new ArrayList<>();
+    List<WorkflowStatus> workflows = new ArrayList<>();
 
     StringBuilder sqlBuilder = new StringBuilder();
     List<Object> parameters = new ArrayList<>();
@@ -1706,7 +1699,7 @@ public class WorkflowDAO {
         try (ResultSet rs = pstmt.executeQuery()) {
           while (rs.next()) {
             WorkflowStatus info = resultsToWorkflowStatus(rs, loadInput, loadOutput, serializer);
-            workflows.add(new StoredWorkflowStatus(info, rs.getString("status")));
+            workflows.add(info);
           }
         }
       } finally {

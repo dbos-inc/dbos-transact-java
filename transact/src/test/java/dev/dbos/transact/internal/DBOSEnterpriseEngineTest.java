@@ -89,9 +89,7 @@ class DBOSEnterpriseEngineTest {
     dbos.startWorkflow(() -> proxy.echo("hello"), new StartWorkflowOptions(workflowId)).getResult();
 
     var statuses = engine.listWorkflows(new ListWorkflowsInput().withWorkflowIds(workflowId));
-    assertEquals(
-        List.of(WorkflowState.SUCCESS), statuses.stream().map(s -> s.status().status()).toList());
-    assertEquals(List.of("SUCCESS"), statuses.stream().map(s -> s.storedStatus()).toList());
+    assertEquals(List.of(WorkflowState.SUCCESS), statuses.stream().map(s -> s.status()).toList());
     assertEquals(1, engine.listWorkflowSteps(workflowId, true, null, null).size());
 
     var forkedId = engine.forkWorkflow(workflowId, 0, new ForkOptions());
@@ -157,9 +155,7 @@ class DBOSEnterpriseEngineTest {
     assertEquals("no-such-workflow", thrown.workflowId());
     assertEquals(
         List.of(workflowId),
-        engine.listWorkflows(new ListWorkflowsInput()).stream()
-            .map(s -> s.status().workflowId())
-            .toList());
+        engine.listWorkflows(new ListWorkflowsInput()).stream().map(s -> s.workflowId()).toList());
   }
 
   @Test

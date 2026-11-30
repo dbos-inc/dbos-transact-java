@@ -21,7 +21,6 @@ import dev.dbos.transact.json.DBOSSerializer;
 import dev.dbos.transact.json.SerializationUtil;
 import dev.dbos.transact.spi.EnterpriseSystemDatabase;
 import dev.dbos.transact.spi.RecordedRecv;
-import dev.dbos.transact.spi.StoredWorkflowStatus;
 import dev.dbos.transact.spi.WorkflowFork;
 import dev.dbos.transact.spi.WorkflowRewind;
 import dev.dbos.transact.workflow.ApplicationRowCounts;
@@ -1369,11 +1368,6 @@ public class SystemDatabase implements AutoCloseable {
 
   public List<WorkflowStatus> listWorkflows(ListWorkflowsInput input) {
     return dbRetry(() -> WorkflowDAO.listWorkflows(ctx, input));
-  }
-
-  /** As {@link #listWorkflows}, with each workflow's status as stored. */
-  public List<StoredWorkflowStatus> listStoredWorkflows(ListWorkflowsInput input) {
-    return dbRetry(() -> WorkflowDAO.listStoredWorkflows(ctx, input));
   }
 
   public @Nullable String findWorkflowIdByDeduplicationId(

@@ -1,7 +1,7 @@
 package dev.dbos.transact.admin;
 
 import dev.dbos.transact.json.JsonUtility;
-import dev.dbos.transact.spi.StoredWorkflowStatus;
+import dev.dbos.transact.workflow.WorkflowStatus;
 
 import java.util.Objects;
 
@@ -40,14 +40,17 @@ class WorkflowsOutput {
   public String ScheduleName;
   public String ApplicationName;
 
-  public WorkflowsOutput(StoredWorkflowStatus stored) {
-    var status = stored.status();
+  public WorkflowsOutput(WorkflowStatus status) {
     Object[] input = status.input();
     Object output = status.output();
     var authenticatedRoles = status.authenticatedRoles();
 
     this.WorkflowUUID = status.workflowId();
-    this.Status = stored.storedStatus();
+    // The status as stored, so a status this version does not know is reported as itself.
+    this.Status =
+        status.unknownStatus() != null
+            ? status.unknownStatus()
+            : status.status() == null ? null : status.status().name();
     this.WorkflowName = status.workflowName();
     this.WorkflowClassName = status.className();
     this.WorkflowConfigName = status.instanceName();

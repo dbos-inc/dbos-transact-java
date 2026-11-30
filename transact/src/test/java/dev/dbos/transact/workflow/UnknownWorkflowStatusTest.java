@@ -7,7 +7,6 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import dev.dbos.transact.DBOS;
-import dev.dbos.transact.DBOSTestAccess;
 import dev.dbos.transact.context.WorkflowOptions;
 import dev.dbos.transact.json.DBOSJavaSerializer;
 import dev.dbos.transact.json.JsonUtility;
@@ -118,27 +117,6 @@ class UnknownWorkflowStatusTest {
     assertThrows(
         IllegalArgumentException.class,
         () -> builder.status(WorkflowState.SUCCESS).unknownStatus(NEWER).build());
-  }
-
-  @Test
-  void aStoredListingCarriesTheStatusAsStored() throws Exception {
-    var workflowId = workflowWithNewerStatus();
-    try (var _o = new WorkflowOptions("known-status").setContext()) {
-      proxy.work();
-    }
-    var systemDatabase = DBOSTestAccess.getSystemDatabase(dbos);
-
-    var newer =
-        systemDatabase.listStoredWorkflows(new ListWorkflowsInput().withWorkflowIds(workflowId));
-    assertEquals(1, newer.size());
-    assertEquals(WorkflowState.UNKNOWN, newer.get(0).status().status());
-    assertEquals(NEWER, newer.get(0).storedStatus());
-
-    var known =
-        systemDatabase.listStoredWorkflows(
-            new ListWorkflowsInput().withWorkflowIds("known-status"));
-    assertEquals(WorkflowState.SUCCESS, known.get(0).status().status());
-    assertEquals("SUCCESS", known.get(0).storedStatus());
   }
 
   @Test
