@@ -1681,6 +1681,7 @@ public class SystemDatabase implements AutoCloseable {
   /** The instant a recv's timeout runs out, recorded the first time and read back by a replay. */
   public Instant recvDeadline(
       String workflowId, int timeoutStepId, Duration timeout, String ownerXid) {
+    // Outside the retry, so every attempt sets the deadline from the first one's reading.
     var firstReading = new AtomicReference<DatabaseTime>();
     return dbRetryIncludingSerializationError(
         "recvDeadline",
@@ -1692,20 +1693,39 @@ public class SystemDatabase implements AutoCloseable {
 
   /** The instant a sleep ends, recorded the first time and read back by a replay. */
   public Instant sleepEnd(String workflowId, int functionId, Duration duration, String ownerXid) {
+    return durableSleepEnd(workflowId, functionId, duration, ownerXid).at();
+  }
+
+  /**
+   * A durable sleep: records its wake time the first time, and waits until the database's clock
+   * reaches the wake time, measured on the monotonic clock from the reading it came with.
+   */
+  public void sleep(String workflowId, int functionId, Duration duration, String ownerXid) {
+    // Only the recording is retried. The wait is not, so a failed attempt neither restarts it nor
+    // stretches it by the backoff.
+    var wake = durableSleepEnd(workflowId, functionId, duration, ownerXid);
+    var left = wake.remaining();
+    logger.debug("Sleeping until {} (duration {})", wake.at(), left);
+    if (left.isNegative() || left.isZero()) {
+      return;
+    }
+    try {
+      Thread.sleep(left.toMillis());
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+      throw new RuntimeException("Sleep was interrupted for workflow " + workflowId, e);
+    }
+  }
+
+  private DurableDeadline durableSleepEnd(
+      String workflowId, int functionId, Duration duration, String ownerXid) {
+    // Outside the retry, so every attempt sets the wake time from the first one's reading.
     var firstReading = new AtomicReference<DatabaseTime>();
     return dbRetryIncludingSerializationError(
         "sleepEnd",
         () ->
             StepsDAO.durableSleepEndTime(
-                    ctx, workflowId, functionId, duration, ownerXid, firstReading)
-                .at());
-  }
-
-  public void sleep(String workflowId, int functionId, Duration duration, String ownerXid) {
-    var firstReading = new AtomicReference<DatabaseTime>();
-    dbRetryIncludingSerializationError(
-        "sleep",
-        () -> StepsDAO.sleep(ctx, workflowId, functionId, duration, ownerXid, firstReading));
+                ctx, workflowId, functionId, duration, ownerXid, firstReading));
   }
 
   public void cancelWorkflows(List<String> workflowIds, boolean cancelChildren) {

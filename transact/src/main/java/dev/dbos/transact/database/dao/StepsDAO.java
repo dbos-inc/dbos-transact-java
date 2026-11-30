@@ -305,28 +305,6 @@ public class StepsDAO {
         rs.getString("application_name"));
   }
 
-  public static void sleep(
-      DbContext ctx,
-      String workflowUuid,
-      int functionId,
-      Duration duration,
-      String ownerXid,
-      AtomicReference<DatabaseTime> firstReading)
-      throws SQLException {
-    var wake = durableSleepEndTime(ctx, workflowUuid, functionId, duration, ownerXid, firstReading);
-    var sleepDuration = wake.remaining();
-    logger.debug("Sleeping until {} (duration {})", wake.at(), sleepDuration);
-    if (sleepDuration.isNegative() || sleepDuration.isZero()) {
-      return;
-    }
-    try {
-      Thread.sleep(sleepDuration.toMillis());
-    } catch (InterruptedException e) {
-      Thread.currentThread().interrupt();
-      throw new RuntimeException("Sleep was interrupted for workflow " + workflowUuid, e);
-    }
-  }
-
   static String getCheckpointName(Connection conn, String schema, String workflowId, int functionId)
       throws SQLException {
     var sql =

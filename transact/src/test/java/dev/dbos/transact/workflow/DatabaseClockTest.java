@@ -7,10 +7,14 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assumptions.assumeFalse;
 
 import dev.dbos.transact.DBOS;
+import dev.dbos.transact.DBOSTestAccess;
 import dev.dbos.transact.StartWorkflowOptions;
+import dev.dbos.transact.context.DBOSContextHolder;
 import dev.dbos.transact.exceptions.DBOSAwaitedWorkflowCancelledException;
+import dev.dbos.transact.internal.DBOSEnterpriseEngine;
 import dev.dbos.transact.internal.DebugTriggers;
 import dev.dbos.transact.json.SerializationUtil;
+import dev.dbos.transact.spi.EnterpriseEngine;
 import dev.dbos.transact.utils.DBUtils;
 import dev.dbos.transact.utils.PgContainer;
 
@@ -36,10 +40,14 @@ interface ClockService {
   String receiver(long timeoutMs);
 
   String eventReader(String targetId, long timeoutMs);
+
+  long[] suspendInstants(long durationMs);
 }
 
 class ClockServiceImpl implements ClockService {
   private final DBOS dbos;
+  // The engine suspend mode is handed, set once DBOS has launched.
+  volatile EnterpriseEngine engine;
 
   ClockServiceImpl(DBOS dbos) {
     this.dbos = dbos;
@@ -68,6 +76,24 @@ class ClockServiceImpl implements ClockService {
   @Workflow
   public String eventReader(String targetId, long timeoutMs) {
     return dbos.<String>getEvent(targetId, "key", Duration.ofMillis(timeoutMs)).orElse("timed out");
+  }
+
+  /**
+   * The instants suspend mode compares with the database's clock: a sleep's end, then a recv's
+   * deadline, each {@code durationMs} out, as epoch milliseconds.
+   */
+  @Override
+  @Workflow
+  public long[] suspendInstants(long durationMs) {
+    var ctx = DBOSContextHolder.get();
+    var duration = Duration.ofMillis(durationMs);
+    var sleepEnd =
+        engine.sleepEnd(
+            ctx.getWorkflowId(), ctx.getAndIncrementFunctionId(), duration, ctx.getOwnerXid());
+    var recvDeadline =
+        engine.recvDeadline(
+            ctx.getWorkflowId(), ctx.getAndIncrementFunctionId(), duration, ctx.getOwnerXid());
+    return new long[] {sleepEnd.toEpochMilli(), recvDeadline.toEpochMilli()};
   }
 }
 
@@ -128,8 +154,12 @@ public class DatabaseClockTest {
     }
     var url = pgContainer.jdbcUrl() + "?currentSchema=%s,pg_catalog,public".formatted(CLOCK_SCHEMA);
     dbos = new DBOS(pgContainer.dbosConfig().withDatabaseUrl(url));
-    proxy = dbos.registerProxy(ClockService.class, new ClockServiceImpl(dbos));
+    var impl = new ClockServiceImpl(dbos);
+    proxy = dbos.registerProxy(ClockService.class, impl);
     dbos.launch();
+    impl.engine =
+        new DBOSEnterpriseEngine(
+            DBOSTestAccess.getDbosExecutor(dbos), DBOSTestAccess.getSystemDatabase(dbos));
     dbos.registerQueue(QUEUE, new QueueOptions());
 
     // The shadow clock really is shifted. The stored times each test checks show that the SDK's
@@ -497,5 +527,97 @@ public class DatabaseClockTest {
             dbos.<String, RuntimeException>startWorkflow(
                     () -> proxy.receiver(WAIT_MS), new StartWorkflowOptions(id))
                 .getResult());
+  }
+
+  @ParameterizedTest
+  @ValueSource(ints = {1, -1})
+  void suspendModesInstantsAreOnTheDatabaseClock(int skewHours) throws Exception {
+    launchSkewed(skewHours);
+    var id = UUID.randomUUID().toString();
+    long durationMs = 60_000;
+
+    long before = databaseNowMs();
+    var instants =
+        dbos.startWorkflow(() -> proxy.suspendInstants(durationMs), new StartWorkflowOptions(id))
+            .getResult();
+    long after = databaseNowMs();
+
+    // Suspend mode compares these with the database's clock, so an hour off would wake a suspended
+    // workflow at once or an hour late.
+    assertBetween(before + durationMs, after + durationMs, instants[0], "sleep end");
+    assertBetween(before + durationMs, after + durationMs, instants[1], "recv deadline");
+    assertEquals(instants[0], recordedInstant(id, 0), "sleep end recorded");
+    assertEquals(instants[1], recordedInstant(id, 1), "recv deadline recorded");
+  }
+
+  /** How long the workflow's row stays locked while its sleep's wake time is recorded. */
+  private static final long LOCK_MS = 2_000;
+
+  /**
+   * Locks {@code workflowId}'s status row from another connection and releases it after {@link
+   * #LOCK_MS}, so the recording that follows, which takes the row to check its owner, waits.
+   */
+  private void lockStatusRowFor(String workflowId) {
+    try {
+      var conn = dataSource.getConnection();
+      conn.setAutoCommit(false);
+      try (var stmt =
+          conn.prepareStatement(
+              "SELECT 1 FROM dbos.workflow_status WHERE workflow_uuid = ? FOR UPDATE")) {
+        stmt.setString(1, workflowId);
+        stmt.executeQuery().close();
+      }
+      var release =
+          new Thread(
+              () -> {
+                try (conn) {
+                  Thread.sleep(LOCK_MS);
+                  conn.rollback();
+                } catch (Exception e) {
+                  throw new RuntimeException(e);
+                }
+              });
+      release.setDaemon(true);
+      release.start();
+    } catch (SQLException e) {
+      throw new RuntimeException(e);
+    }
+  }
+
+  @ParameterizedTest
+  @ValueSource(ints = {1, -1})
+  void aSleepRecordedBehindALockWakesAtItsWakeTime(int skewHours) throws Exception {
+    launchSkewed(skewHours);
+    var id = UUID.randomUUID().toString();
+    var trigger = DebugTriggers.DEBUG_TRIGGER_DURABLE_END_TIME_RECORD + id;
+    var locked = new AtomicBoolean();
+    DebugTriggers.setDebugTrigger(
+        trigger,
+        new DebugTriggers.DebugAction()
+            .setCallback(
+                () -> {
+                  if (locked.compareAndSet(false, true)) {
+                    lockStatusRowFor(id);
+                  }
+                }));
+    try {
+      long before = databaseNowMs();
+      long start = System.nanoTime();
+      var result =
+          dbos.<String, RuntimeException>startWorkflow(
+                  () -> proxy.sleeper(WAIT_MS), new StartWorkflowOptions(id))
+              .getResult();
+      long elapsedMs = Duration.ofNanos(System.nanoTime() - start).toMillis();
+
+      assertEquals("woke", result);
+      assertTrue(locked.get(), "the row was not locked");
+      // The wake time is set from the reading taken before the wait on the lock, and the sleep is
+      // measured from that reading, so the wait comes off the sleep rather than being added to it.
+      assertBetween(
+          before + WAIT_MS, before + WAIT_MS + 800, recordedInstant(id, SLEEP_STEP), "wake time");
+      assertBetween(WAIT_MS - 1_000, WAIT_MS + 1_000, elapsedMs, "waited ms");
+    } finally {
+      DebugTriggers.clearDebugTrigger(trigger);
+    }
   }
 }
