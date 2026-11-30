@@ -516,11 +516,10 @@ public final class Debouncer<R> {
   private static DBOSQueueDuplicatedException refuseUnknownHolder(
       DeduplicationHolder holder, String userWorkflowId, String queue, String dedupId) {
     logger.warn(
-        "Debounce key {} is held by workflow {} with status {}, which this version does not know;"
-            + " refusing the debounce",
+        "Debounce key {} is held by workflow {}, whose status this version does not know; refusing"
+            + " the debounce",
         dedupId,
-        holder.workflowId(),
-        holder.statusValue());
+        holder.workflowId());
     return new DBOSQueueDuplicatedException(userWorkflowId, queue, dedupId);
   }
 
@@ -642,7 +641,7 @@ public final class Debouncer<R> {
       return holder;
     }
     if (recorded instanceof String workflowId) {
-      return new DeduplicationHolder(workflowId, null, null, null, null, null, false, null);
+      return new DeduplicationHolder(workflowId, null, null, null, null, null, false);
     }
     // A custom serializer that does not preserve Java types round-trips the record to a map.
     // Everything the record held is still there; only the type was lost.
@@ -654,8 +653,7 @@ public final class Debouncer<R> {
           map.get("className") instanceof String className ? className : null,
           map.get("instanceName") instanceof String instanceName ? instanceName : null,
           map.get("status") instanceof String status ? WorkflowState.fromStatusValue(status) : null,
-          map.get("isDebounced") instanceof Boolean debounced && debounced,
-          map.get("statusValue") instanceof String statusValue ? statusValue : null);
+          map.get("isDebounced") instanceof Boolean debounced && debounced);
     }
     throw new IllegalStateException(
         "DBOS.lookupDebouncer recorded an unexpected %s".formatted(recorded.getClass().getName()));

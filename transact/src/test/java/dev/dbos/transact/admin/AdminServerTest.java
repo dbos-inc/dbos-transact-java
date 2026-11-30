@@ -15,6 +15,7 @@ import static org.mockito.Mockito.when;
 import dev.dbos.transact.database.SystemDatabase;
 import dev.dbos.transact.execution.DBOSExecutor;
 import dev.dbos.transact.json.JsonUtility;
+import dev.dbos.transact.spi.StoredWorkflowStatus;
 import dev.dbos.transact.utils.WorkflowStatusBuilder;
 import dev.dbos.transact.workflow.ErrorResult;
 import dev.dbos.transact.workflow.ForkOptions;
@@ -316,7 +317,7 @@ class AdminServerTest {
             .appId("test-app-id")
             .build());
 
-    when(mockDB.listWorkflows(any())).thenReturn(statuses);
+    when(mockDB.listStoredWorkflows(any())).thenReturn(stored(statuses));
 
     try (var server = new AdminServer(port, mockExec, mockDB)) {
       server.start();
@@ -342,7 +343,7 @@ class AdminServerTest {
       ArgumentCaptor<ListWorkflowsInput> inputCaptor =
           ArgumentCaptor.forClass(ListWorkflowsInput.class);
 
-      verify(mockDB).listWorkflows(inputCaptor.capture());
+      verify(mockDB).listStoredWorkflows(inputCaptor.capture());
       var input = inputCaptor.getValue();
       assertEquals(List.of("WF"), input.workflowIdPrefix());
       assertEquals(OffsetDateTime.parse("2025-10-09T11:26:05-07:00").toInstant(), input.endTime());
@@ -351,7 +352,7 @@ class AdminServerTest {
 
   @Test
   public void listWorkflowsArrayFilters() throws IOException {
-    when(mockDB.listWorkflows(any())).thenReturn(new ArrayList<>());
+    when(mockDB.listStoredWorkflows(any())).thenReturn(stored(new ArrayList<>()));
 
     try (var server = new AdminServer(port, mockExec, mockDB)) {
       server.start();
@@ -374,7 +375,7 @@ class AdminServerTest {
 
       ArgumentCaptor<ListWorkflowsInput> inputCaptor =
           ArgumentCaptor.forClass(ListWorkflowsInput.class);
-      verify(mockDB).listWorkflows(inputCaptor.capture());
+      verify(mockDB).listStoredWorkflows(inputCaptor.capture());
       var input = inputCaptor.getValue();
       assertEquals(List.of("WF1", "WF2"), input.workflowName());
       assertEquals(List.of(WorkflowState.PENDING, WorkflowState.SUCCESS), input.status());
@@ -420,7 +421,7 @@ class AdminServerTest {
             .queueName("test-queue-name")
             .build());
 
-    when(mockDB.listWorkflows(any())).thenReturn(statuses);
+    when(mockDB.listStoredWorkflows(any())).thenReturn(stored(statuses));
 
     try (var server = new AdminServer(port, mockExec, mockDB)) {
       server.start();
@@ -447,7 +448,7 @@ class AdminServerTest {
       ArgumentCaptor<ListWorkflowsInput> inputCaptor =
           ArgumentCaptor.forClass(ListWorkflowsInput.class);
 
-      verify(mockDB).listWorkflows(inputCaptor.capture());
+      verify(mockDB).listStoredWorkflows(inputCaptor.capture());
       var input = inputCaptor.getValue();
       assertEquals(List.of("some-queue"), input.queueName());
       assertTrue(input.queuesOnly());
@@ -465,7 +466,7 @@ class AdminServerTest {
             .updatedAt(Instant.ofEpochMilli(1754946202215L))
             .build();
 
-    when(mockDB.listWorkflows(any())).thenReturn(List.of(status));
+    when(mockDB.listStoredWorkflows(any())).thenReturn(stored(List.of(status)));
 
     try (var server = new AdminServer(port, mockExec, mockDB)) {
       server.start();
@@ -484,7 +485,7 @@ class AdminServerTest {
       ArgumentCaptor<ListWorkflowsInput> inputCaptor =
           ArgumentCaptor.forClass(ListWorkflowsInput.class);
 
-      verify(mockDB).listWorkflows(inputCaptor.capture());
+      verify(mockDB).listStoredWorkflows(inputCaptor.capture());
       var input = inputCaptor.getValue();
       assertEquals(List.of(status.workflowId()), input.workflowIds());
 
@@ -504,7 +505,7 @@ class AdminServerTest {
   @Test
   public void getWorkflowNotFound() throws IOException {
     List<WorkflowStatus> statuses = new ArrayList<WorkflowStatus>();
-    when(mockDB.listWorkflows(any())).thenReturn(statuses);
+    when(mockDB.listStoredWorkflows(any())).thenReturn(stored(statuses));
 
     try (var server = new AdminServer(port, mockExec, mockDB)) {
       server.start();
@@ -679,5 +680,9 @@ class AdminServerTest {
       assertEquals("test-new-wf-id", options.forkedWorkflowId());
       assertNull(options.timeout());
     }
+  }
+
+  private static List<StoredWorkflowStatus> stored(List<WorkflowStatus> statuses) {
+    return statuses.stream().map(s -> new StoredWorkflowStatus(s, s.status().name())).toList();
   }
 }

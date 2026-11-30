@@ -1853,7 +1853,9 @@ public class DebouncerTest {
                         .withQueue(userQueue)
                         .debounce("newer", Duration.ofMillis(300), () -> svc.process("fresh"))));
 
-    assertEquals("SOMETHING_NEWER", dbos.getWorkflowStatus(holder).orElseThrow().statusValue());
+    try (var dataSource = pgContainer.dataSource()) {
+      assertEquals("SOMETHING_NEWER", DBUtils.getWorkflowRow(dataSource, holder).status());
+    }
     assertEquals(0, countWorkflowsByName("process"));
   }
 

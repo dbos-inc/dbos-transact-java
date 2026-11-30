@@ -23,6 +23,7 @@ import dev.dbos.transact.internal.DebugTriggers;
 import dev.dbos.transact.json.DBOSSerializer;
 import dev.dbos.transact.json.JsonUtility;
 import dev.dbos.transact.json.SerializationUtil;
+import dev.dbos.transact.spi.StoredWorkflowStatus;
 import dev.dbos.transact.spi.WorkflowFork;
 import dev.dbos.transact.spi.WorkflowRewind;
 import dev.dbos.transact.workflow.DebounceResult;
@@ -919,16 +920,14 @@ public class WorkflowDAO {
         if (!rs.next()) {
           return null;
         }
-        String statusValue = rs.getString("status");
         return new DeduplicationHolder(
             rs.getString("workflow_uuid"),
             rs.getString("application_name"),
             rs.getString("name"),
             rs.getString("class_name"),
             rs.getString("config_name"),
-            WorkflowState.fromStatusValue(statusValue),
-            rs.getBoolean("is_debounced"),
-            statusValue);
+            WorkflowState.fromStatusValue(rs.getString("status")),
+            rs.getBoolean("is_debounced"));
       }
     }
   }
@@ -1498,13 +1497,19 @@ public class WorkflowDAO {
 
   public static List<WorkflowStatus> listWorkflows(DbContext ctx, ListWorkflowsInput input)
       throws SQLException {
+    return listStoredWorkflows(ctx, input).stream().map(StoredWorkflowStatus::status).toList();
+  }
+
+  /** As {@link #listWorkflows}, with each workflow's status as stored. */
+  public static List<StoredWorkflowStatus> listStoredWorkflows(
+      DbContext ctx, ListWorkflowsInput input) throws SQLException {
 
     DBOSSerializer serializer = ctx.serializer();
     if (input == null) {
       input = new ListWorkflowsInput();
     }
 
-    List<WorkflowStatus> workflows = new ArrayList<>();
+    List<StoredWorkflowStatus> workflows = new ArrayList<>();
 
     StringBuilder sqlBuilder = new StringBuilder();
     List<Object> parameters = new ArrayList<>();
@@ -1701,7 +1706,7 @@ public class WorkflowDAO {
         try (ResultSet rs = pstmt.executeQuery()) {
           while (rs.next()) {
             WorkflowStatus info = resultsToWorkflowStatus(rs, loadInput, loadOutput, serializer);
-            workflows.add(info);
+            workflows.add(new StoredWorkflowStatus(info, rs.getString("status")));
           }
         }
       } finally {
@@ -1717,7 +1722,6 @@ public class WorkflowDAO {
   private static WorkflowStatus resultsToWorkflowStatus(
       ResultSet rs, boolean loadInput, boolean loadOutput, DBOSSerializer serializer)
       throws SQLException {
-    String statusValue = rs.getString("status");
     String authenticatedRolesJson = rs.getString("authenticated_roles");
     String attributesJson = rs.getString("attributes");
     String serializedInput = loadInput ? rs.getString("inputs") : null;
@@ -1730,7 +1734,7 @@ public class WorkflowDAO {
     WorkflowStatus info =
         new WorkflowStatus(
             rs.getString("workflow_uuid"),
-            WorkflowState.fromStatusValue(statusValue),
+            WorkflowState.fromStatusValue(rs.getString("status")),
             rs.getString("name"),
             rs.getString("class_name"),
             rs.getString("config_name"),
@@ -1774,8 +1778,7 @@ public class WorkflowDAO {
             rs.getString("schedule_name"),
             rs.getString("application_name"),
             rs.getBoolean("is_debounced"),
-            SystemDatabase.toInstant(rs.getObject("debounce_deadline_epoch_ms", Long.class)),
-            statusValue);
+            SystemDatabase.toInstant(rs.getObject("debounce_deadline_epoch_ms", Long.class)));
     return info;
   }
 

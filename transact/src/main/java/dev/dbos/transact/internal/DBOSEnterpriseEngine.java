@@ -6,6 +6,7 @@ import dev.dbos.transact.execution.DBOSExecutor;
 import dev.dbos.transact.spi.EnterpriseEngine;
 import dev.dbos.transact.spi.EnterpriseSystemDatabase;
 import dev.dbos.transact.spi.RecordedRecv;
+import dev.dbos.transact.spi.StoredWorkflowStatus;
 import dev.dbos.transact.spi.WorkflowFork;
 import dev.dbos.transact.spi.WorkflowRewind;
 import dev.dbos.transact.workflow.ForkOptions;
@@ -16,7 +17,6 @@ import dev.dbos.transact.workflow.ScheduleStatus;
 import dev.dbos.transact.workflow.StepInfo;
 import dev.dbos.transact.workflow.VersionInfo;
 import dev.dbos.transact.workflow.WorkflowSchedule;
-import dev.dbos.transact.workflow.WorkflowStatus;
 
 import java.time.Duration;
 import java.time.Instant;
@@ -106,8 +106,8 @@ public final class DBOSEnterpriseEngine implements EnterpriseEngine {
   }
 
   @Override
-  public List<WorkflowStatus> listWorkflows(ListWorkflowsInput input) {
-    return systemDatabase.listWorkflows(input);
+  public List<StoredWorkflowStatus> listWorkflows(ListWorkflowsInput input) {
+    return systemDatabase.listStoredWorkflows(input);
   }
 
   @Override

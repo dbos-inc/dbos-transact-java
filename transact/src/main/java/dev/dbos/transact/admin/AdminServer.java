@@ -179,7 +179,7 @@ public class AdminServer implements AutoCloseable {
 
     var request = JsonUtility.fromJson(exchange.getRequestBody(), ListWorkflowsRequest.class);
     var input = request.asInput();
-    var workflows = systemDatabase.listWorkflows(input);
+    var workflows = systemDatabase.listStoredWorkflows(input);
     var response = workflows.stream().map(WorkflowsOutput::new).collect(Collectors.toList());
     sendMappedJson(exchange, 200, response);
   }
@@ -189,14 +189,14 @@ public class AdminServer implements AutoCloseable {
 
     var request = JsonUtility.fromJson(exchange.getRequestBody(), ListQueuedWorkflowsRequest.class);
     var input = request.asInput();
-    var workflows = systemDatabase.listWorkflows(input);
+    var workflows = systemDatabase.listStoredWorkflows(input);
     var response = workflows.stream().map(WorkflowsOutput::new).collect(Collectors.toList());
     sendMappedJson(exchange, 200, response);
   }
 
   private void getWorkflow(HttpExchange exchange, String wfid) throws IOException {
     var input = new ListWorkflowsInput(wfid);
-    var workflows = systemDatabase.listWorkflows(input);
+    var workflows = systemDatabase.listStoredWorkflows(input);
     if (workflows.isEmpty()) {
       sendText(exchange, 404, "Workflow not found");
       return;

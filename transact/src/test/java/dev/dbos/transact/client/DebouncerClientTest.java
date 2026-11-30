@@ -515,8 +515,7 @@ public class DebouncerClientTest {
                         .withQueue(QueueName.of(USER_QUEUE))
                         .debounce("newer", Duration.ofMillis(300), "fresh")));
 
-    assertEquals(
-        "SOMETHING_NEWER", dbosClient.getWorkflowStatus(holder).orElseThrow().statusValue());
+    assertEquals("SOMETHING_NEWER", DBUtils.getWorkflowRow(dataSource, holder).status());
     assertTrue(dbosClient.getWorkflowStatus("promised-cu").isEmpty());
     assertTrue(
         dbosClient

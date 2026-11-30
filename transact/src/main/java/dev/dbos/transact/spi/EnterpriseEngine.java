@@ -9,7 +9,6 @@ import dev.dbos.transact.workflow.ScheduleStatus;
 import dev.dbos.transact.workflow.StepInfo;
 import dev.dbos.transact.workflow.VersionInfo;
 import dev.dbos.transact.workflow.WorkflowSchedule;
-import dev.dbos.transact.workflow.WorkflowStatus;
 
 import java.time.Duration;
 import java.time.Instant;
@@ -141,12 +140,13 @@ public interface EnterpriseEngine {
   void checkRewindable(List<String> workflowIds);
 
   /**
-   * Lists workflows.
+   * Lists workflows, each with its status as stored, so a status this version does not know is
+   * reported as written rather than as {@code UNKNOWN}.
    *
    * @param input the filters
    * @return the matching workflows
    */
-  List<WorkflowStatus> listWorkflows(ListWorkflowsInput input);
+  List<StoredWorkflowStatus> listWorkflows(ListWorkflowsInput input);
 
   /**
    * Lists a workflow's steps.
