@@ -24,6 +24,7 @@ import dev.dbos.transact.json.DBOSSerializer;
 import dev.dbos.transact.json.JsonUtility;
 import dev.dbos.transact.json.SerializationUtil;
 import dev.dbos.transact.spi.WorkflowFork;
+import dev.dbos.transact.spi.WorkflowRewind;
 import dev.dbos.transact.workflow.DebounceResult;
 import dev.dbos.transact.workflow.Debouncer.DebounceIds;
 import dev.dbos.transact.workflow.DeduplicationHolder;
@@ -432,7 +433,7 @@ public class WorkflowDAO {
           result =
               new InsertWorkflowResult(
                   rs.getInt("recovery_attempts"),
-                  WorkflowState.valueOf(rs.getString("status")),
+                  WorkflowState.fromStatusValue(rs.getString("status")),
                   rs.getString("name"),
                   rs.getString("class_name"),
                   rs.getString("config_name"),
@@ -776,7 +777,7 @@ public class WorkflowDAO {
         if (rs.next()) {
           // Read first, so the reading is paired with the monotonic clock as the row arrives.
           clock = DatabaseTime.read(rs, "db_now");
-          workflowState = WorkflowState.valueOf(rs.getString("status"));
+          workflowState = WorkflowState.fromStatusValue(rs.getString("status"));
           currentOwner = rs.getString("owner_xid");
         }
       }
@@ -866,7 +867,7 @@ public class WorkflowDAO {
     try (var stmt = conn.prepareStatement(sql)) {
       stmt.setString(1, Objects.requireNonNull(workflowId));
       try (var rs = stmt.executeQuery()) {
-        return rs.next() ? WorkflowState.valueOf(rs.getString("status")) : null;
+        return rs.next() ? WorkflowState.fromStatusValue(rs.getString("status")) : null;
       }
     }
   }
@@ -915,16 +916,19 @@ public class WorkflowDAO {
       stmt.setString(1, queueName);
       stmt.setString(2, deduplicationId);
       try (var rs = stmt.executeQuery()) {
-        return rs.next()
-            ? new DeduplicationHolder(
-                rs.getString("workflow_uuid"),
-                rs.getString("application_name"),
-                rs.getString("name"),
-                rs.getString("class_name"),
-                rs.getString("config_name"),
-                WorkflowState.valueOf(rs.getString("status")),
-                rs.getBoolean("is_debounced"))
-            : null;
+        if (!rs.next()) {
+          return null;
+        }
+        String statusValue = rs.getString("status");
+        return new DeduplicationHolder(
+            rs.getString("workflow_uuid"),
+            rs.getString("application_name"),
+            rs.getString("name"),
+            rs.getString("class_name"),
+            rs.getString("config_name"),
+            WorkflowState.fromStatusValue(statusValue),
+            rs.getBoolean("is_debounced"),
+            statusValue);
       }
     }
   }
@@ -1017,7 +1021,7 @@ public class WorkflowDAO {
         if (!rs.next()) {
           return null;
         }
-        status = WorkflowState.valueOf(rs.getString("status"));
+        status = WorkflowState.fromStatusValue(rs.getString("status"));
       }
     }
     if (!status.isActive()) {
@@ -1109,6 +1113,7 @@ public class WorkflowDAO {
       String className,
       @Nullable String instanceName,
       String queueName,
+      String qualifiedDeduplicationId,
       String deduplicationId,
       long delayUntilEpochMs,
       Object[] args,
@@ -1146,6 +1151,7 @@ public class WorkflowDAO {
                     className,
                     instanceName,
                     queueName,
+                    qualifiedDeduplicationId,
                     deduplicationId,
                     delayUntilEpochMs,
                     serializedArgs.serializedValue(),
@@ -1203,6 +1209,13 @@ public class WorkflowDAO {
     return null;
   }
 
+  /**
+   * Extends the debounced workflow holding the key, under {@code qualifiedDeduplicationId} first
+   * and then {@code deduplicationId}, the spelling this release writes. A row under the qualified
+   * spelling is the newer, written by the release after this one, so it wins when both exist. When
+   * neither is extended, the holder reported is {@code deduplicationId}'s, which is the key an
+   * enqueue from this release collides with.
+   */
   private static DebounceResult bounce(
       DbContext ctx,
       Connection conn,
@@ -1210,6 +1223,7 @@ public class WorkflowDAO {
       String className,
       @Nullable String instanceName,
       String queueName,
+      String qualifiedDeduplicationId,
       String deduplicationId,
       long delayUntilEpochMs,
       String inputs,
@@ -1254,25 +1268,30 @@ public class WorkflowDAO {
         """
             .formatted(ctx.schema());
     String workflowId = null;
-    try (var stmt = conn.prepareStatement(sql)) {
-      int i = 1;
-      stmt.setLong(i++, delayUntilEpochMs);
-      stmt.setLong(i++, delayUntilEpochMs);
-      stmt.setString(i++, serialization);
-      if (ctx.appName() != null) {
-        stmt.setString(i++, ctx.appName());
-      }
-      stmt.setString(i++, workflowName);
-      stmt.setString(i++, className);
-      stmt.setString(i++, instanceName);
-      stmt.setString(i++, queueName);
-      stmt.setString(i++, deduplicationId);
-      stmt.setString(i++, WorkflowState.DELAYED.name());
-      ctx.bindAppScope(stmt, i);
-      try (var rs = stmt.executeQuery()) {
-        if (rs.next()) {
-          workflowId = rs.getString("workflow_uuid");
+    for (var spelling : List.of(qualifiedDeduplicationId, deduplicationId)) {
+      try (var stmt = conn.prepareStatement(sql)) {
+        int i = 1;
+        stmt.setLong(i++, delayUntilEpochMs);
+        stmt.setLong(i++, delayUntilEpochMs);
+        stmt.setString(i++, serialization);
+        if (ctx.appName() != null) {
+          stmt.setString(i++, ctx.appName());
         }
+        stmt.setString(i++, workflowName);
+        stmt.setString(i++, className);
+        stmt.setString(i++, instanceName);
+        stmt.setString(i++, queueName);
+        stmt.setString(i++, spelling);
+        stmt.setString(i++, WorkflowState.DELAYED.name());
+        ctx.bindAppScope(stmt, i);
+        try (var rs = stmt.executeQuery()) {
+          if (rs.next()) {
+            workflowId = rs.getString("workflow_uuid");
+          }
+        }
+      }
+      if (workflowId != null) {
+        break;
       }
     }
     if (workflowId != null) {
@@ -1383,6 +1402,44 @@ public class WorkflowDAO {
       WorkflowState.activeNames().stream()
           .map(name -> "'" + name + "'")
           .collect(Collectors.joining(", "));
+
+  /** Every status this version knows, as a quoted SQL list, as {@link #ACTIVE_STATUS_LITERALS}. */
+  private static final String KNOWN_STATUS_LITERALS =
+      WorkflowState.knownNames().stream()
+          .map(name -> "'" + name + "'")
+          .collect(Collectors.joining(", "));
+
+  /**
+   * The listing's status filter, or null for none. A workflow matches a state in {@code states},
+   * or, for {@link WorkflowState#UNKNOWN}, any status this version does not know.
+   */
+  private static @Nullable String statusCondition(
+      @Nullable List<WorkflowState> states, List<Object> parameters) {
+    var names = new ArrayList<String>();
+    boolean unknown = false;
+    if (states != null) {
+      for (var state : states) {
+        if (state == WorkflowState.UNKNOWN) {
+          unknown = true;
+        } else {
+          names.add(state.name());
+        }
+      }
+    }
+    var conditions = new ArrayList<String>();
+    if (!names.isEmpty()) {
+      conditions.add("status = ANY(?)");
+      parameters.add(names);
+    }
+    if (unknown) {
+      conditions.add("status NOT IN (" + KNOWN_STATUS_LITERALS + ")");
+    }
+    return switch (conditions.size()) {
+      case 0 -> null;
+      case 1 -> conditions.get(0);
+      default -> "(" + String.join(" OR ", conditions) + ")";
+    };
+  }
 
   /**
    * Cancels up to {@code limit} of this application's active workflows whose deadline has passed on
@@ -1574,9 +1631,9 @@ public class WorkflowDAO {
       whereConditions.add("started_at_epoch_ms <= ?");
       parameters.add(input.dequeuedBefore().toEpochMilli());
     }
-    if (input.status() != null && !input.status().isEmpty()) {
-      whereConditions.add("status = ANY(?)");
-      parameters.add(input.status());
+    var statusCondition = statusCondition(input.status(), parameters);
+    if (statusCondition != null) {
+      whereConditions.add(statusCondition);
     }
     if (input.applicationVersion() != null && !input.applicationVersion().isEmpty()) {
       whereConditions.add("application_version = ANY(?)");
@@ -1660,6 +1717,7 @@ public class WorkflowDAO {
   private static WorkflowStatus resultsToWorkflowStatus(
       ResultSet rs, boolean loadInput, boolean loadOutput, DBOSSerializer serializer)
       throws SQLException {
+    String statusValue = rs.getString("status");
     String authenticatedRolesJson = rs.getString("authenticated_roles");
     String attributesJson = rs.getString("attributes");
     String serializedInput = loadInput ? rs.getString("inputs") : null;
@@ -1672,7 +1730,7 @@ public class WorkflowDAO {
     WorkflowStatus info =
         new WorkflowStatus(
             rs.getString("workflow_uuid"),
-            WorkflowState.valueOf(rs.getString("status")),
+            WorkflowState.fromStatusValue(statusValue),
             rs.getString("name"),
             rs.getString("class_name"),
             rs.getString("config_name"),
@@ -1716,7 +1774,8 @@ public class WorkflowDAO {
             rs.getString("schedule_name"),
             rs.getString("application_name"),
             rs.getBoolean("is_debounced"),
-            SystemDatabase.toInstant(rs.getObject("debounce_deadline_epoch_ms", Long.class)));
+            SystemDatabase.toInstant(rs.getObject("debounce_deadline_epoch_ms", Long.class)),
+            statusValue);
     return info;
   }
 
@@ -1757,7 +1816,7 @@ public class WorkflowDAO {
             String status = rs.getString("status");
             String serialization = rs.getString("serialization");
 
-            switch (WorkflowState.valueOf(status.toUpperCase())) {
+            switch (WorkflowState.fromStatusValue(status)) {
               case SUCCESS -> {
                 String output = rs.getString("output");
                 Object outputValue =
@@ -2086,11 +2145,11 @@ public class WorkflowDAO {
   }
 
   /**
-   * Drops a terminal workflow's history from {@code startStep} on and re-enqueues it under the same
+   * Drops each terminal workflow's history from its start step on and re-enqueues it under the same
    * ID, so a replay re-executes everything from that step. Unlike a fork, this writes no new
    * workflow: peers keep addressing the same ID.
    *
-   * <p>In one transaction, from {@code startStep} on, it:
+   * <p>In one transaction, for each workflow, from its start step on, it:
    *
    * <ul>
    *   <li>rolls each event published past the cut back to its last value from before the cut, or
@@ -2103,183 +2162,232 @@ public class WorkflowDAO {
    *   <li>re-enqueues the workflow.
    * </ul>
    *
-   * @throws DBOSNonExistentWorkflowException if the workflow does not exist
-   * @throws IllegalStateException if the workflow is not in a terminal state, or changed status
-   *     while being rewound
+   * <p>The rewinds must already be one per workflow. The statuses are read without locking the
+   * rows: a workflow whose status changes afterwards fails its rewind's guarded update, which
+   * refuses the whole batch.
+   *
+   * @throws DBOSNonExistentWorkflowException if a workflow does not exist
+   * @throws IllegalStateException if a workflow is not in a terminal state, or changed status while
+   *     being rewound
    */
-  public static void rewindWorkflow(
-      DbContext ctx, String workflowId, int startStep, RewindOptions options) throws SQLException {
-    // Function IDs start at 0, so 0 is the whole history.
-    if (startStep < 0) {
-      throw new IllegalArgumentException("startStep must be >= 0, got " + startStep);
-    }
+  public static void rewindWorkflows(
+      DbContext ctx, List<WorkflowRewind> rewinds, RewindOptions options) throws SQLException {
     Objects.requireNonNull(options, "RewindOptions must not be null");
+    if (rewinds.isEmpty()) {
+      return;
+    }
     var schema = ctx.schema();
+    var workflowIds = rewinds.stream().map(WorkflowRewind::workflowId).toList();
 
     try (var txConn = ctx.getConnection()) {
       SqlTransaction.run(
           txConn,
           conn -> {
-            var state = readRewindableState(conn, schema, workflowId);
-
-            // Whether a key was published at or past the cut. %2$s is the key column the
-            // correlated subquery compares against.
-            var publishedPastCut =
-                """
-                  EXISTS (
-                    SELECT 1 FROM "%1$s".workflow_events_history discarded
-                    WHERE discarded.workflow_uuid = ? AND discarded.key = %2$s
-                      AND discarded.function_id >= ?
-                  )
-                """;
-
-            // workflow_events_history is the undo log for workflow_events, so the events are
-            // rolled back before the history past the cut is deleted. First unpublish every key
-            // the discarded steps published...
-            var unpublishSql =
-                ("""
-                  DELETE FROM "%1$s".workflow_events
-                  WHERE workflow_uuid = ? AND """
-                        + publishedPastCut)
-                    .formatted(schema, "\"%s\".workflow_events.key".formatted(schema));
-            try (var stmt = conn.prepareStatement(unpublishSql)) {
-              stmt.setString(1, workflowId);
-              stmt.setString(2, workflowId);
-              stmt.setInt(3, startStep);
-              stmt.executeUpdate();
-            }
-
-            // ...then restore those keys to the last value published before the cut, if any.
-            var restoreSql =
-                ("""
-                  INSERT INTO "%1$s".workflow_events (workflow_uuid, key, value, serialization)
-                  SELECT surviving.workflow_uuid, surviving.key, surviving.value,
-                         surviving.serialization
-                  FROM (
-                    SELECT weh.workflow_uuid, weh.key, weh.value, weh.serialization,
-                           ROW_NUMBER() OVER (PARTITION BY weh.key ORDER BY weh.function_id DESC)
-                             AS rn
-                    FROM "%1$s".workflow_events_history weh
-                    WHERE weh.workflow_uuid = ? AND weh.function_id < ? AND """
-                        + publishedPastCut
-                        + """
-                  ) surviving
-                  WHERE surviving.rn = 1
-                """)
-                    .formatted(schema, "weh.key");
-            try (var stmt = conn.prepareStatement(restoreSql)) {
-              stmt.setString(1, workflowId);
-              stmt.setInt(2, startStep);
-              stmt.setString(3, workflowId);
-              stmt.setInt(4, startStep);
-              stmt.executeUpdate();
-            }
-
-            StreamsDAO.deleteCloseSentinels(conn, schema, workflowId, startStep);
-
-            for (var table : List.of("operation_outputs", "workflow_events_history")) {
-              var deleteSql =
-                  """
-                    DELETE FROM "%s".%s WHERE workflow_uuid = ? AND function_id >= ?
-                  """
-                      .formatted(schema, table);
-              try (var stmt = conn.prepareStatement(deleteSql)) {
-                stmt.setString(1, workflowId);
-                stmt.setInt(2, startStep);
-                stmt.executeUpdate();
-              }
-            }
-
-            var notificationsSql =
-                """
-                  DELETE FROM "%s".notifications
-                  WHERE destination_uuid = ?
-                    AND (consumed_by_function_id >= ? OR consumed = FALSE)
-                """
-                    .formatted(schema);
-            try (var stmt = conn.prepareStatement(notificationsSql)) {
-              stmt.setString(1, workflowId);
-              stmt.setInt(2, startStep);
-              stmt.executeUpdate();
-            }
-
-            var outputSql =
-                """
-                  DELETE FROM "%s".workflow_output WHERE workflow_uuid = ?
-                """
-                    .formatted(schema);
-            try (var stmt = conn.prepareStatement(outputSql)) {
-              stmt.setString(1, workflowId);
-              stmt.executeUpdate();
-            }
-
-            // Re-enqueue. The legacy output and error columns are cleared too: reads fall back to
-            // them when there is no workflow_output row, so a value left there would be returned
-            // as the rewound workflow's result. Re-asserting the status read above keeps a
-            // workflow that moved on underneath this transaction from being resurrected.
-            var setVersion =
-                options.applicationVersion() != null ? ", application_version = ?" : "";
-            var enqueueSql =
-                """
-                  UPDATE "%1$s".workflow_status
-                  SET status = ?, owner_xid = NULL, queue_name = COALESCE(?, queue_name, ?),
-                      queue_partition_key = COALESCE(?, queue_partition_key),
-                      recovery_attempts = 0, workflow_deadline_epoch_ms = NULL,
-                      deduplication_id = NULL, suspend_key = NULL, started_at_epoch_ms = NULL,
-                      completed_at = NULL,
-                      output = NULL, error = NULL, updated_at = %2$s%3$s
-                  WHERE workflow_uuid = ? AND status = ?
-                """
-                    .formatted(schema, SystemDatabase.NOW_EPOCH_MS, setVersion);
-            try (var stmt = conn.prepareStatement(enqueueSql)) {
-              int i = 1;
-              stmt.setString(i++, WorkflowState.ENQUEUED.name());
-              stmt.setString(i++, options.queueName());
-              stmt.setString(i++, Constants.DBOS_INTERNAL_QUEUE);
-              stmt.setString(i++, options.queuePartitionKey());
-              if (options.applicationVersion() != null) {
-                stmt.setString(i++, options.applicationVersion());
-              }
-              stmt.setString(i++, workflowId);
-              stmt.setString(i++, state.name());
-              if (stmt.executeUpdate() != 1) {
-                throw new IllegalStateException(
-                    "Workflow %s changed status while being rewound; retry the rewind"
-                        .formatted(workflowId));
-              }
+            var states = readRewindableStates(conn, schema, workflowIds);
+            DebugTriggers.debugTriggerPoint(DebugTriggers.DEBUG_TRIGGER_REWIND_AFTER_STATUS_READ);
+            for (var rewind : rewinds) {
+              rewindWorkflowTxn(
+                  conn,
+                  schema,
+                  rewind.workflowId(),
+                  rewind.startStep(),
+                  states.get(rewind.workflowId()),
+                  options);
             }
           });
     }
   }
 
-  /**
-   * Checks that a workflow can be rewound, without changing anything: it must exist and be in a
-   * terminal state. A rewind repeats this check in its own transaction; this one lets a caller
-   * refuse before touching anything outside the system database.
-   */
-  public static void checkRewindable(DbContext ctx, String workflowId, int startStep)
+  /** A rewind's statements, for a workflow already read to be in {@code state}. */
+  private static void rewindWorkflowTxn(
+      Connection conn,
+      String schema,
+      String workflowId,
+      int startStep,
+      WorkflowState state,
+      RewindOptions options)
       throws SQLException {
-    if (startStep < 0) {
-      throw new IllegalArgumentException("startStep must be >= 0, got " + startStep);
+    // Whether a key was published at or past the cut. %2$s is the key column the
+    // correlated subquery compares against.
+    var publishedPastCut =
+        """
+          EXISTS (
+            SELECT 1 FROM "%1$s".workflow_events_history discarded
+            WHERE discarded.workflow_uuid = ? AND discarded.key = %2$s
+              AND discarded.function_id >= ?
+          )
+        """;
+
+    // workflow_events_history is the undo log for workflow_events, so the events are
+    // rolled back before the history past the cut is deleted. First unpublish every key
+    // the discarded steps published...
+    var unpublishSql =
+        ("""
+          DELETE FROM "%1$s".workflow_events
+          WHERE workflow_uuid = ? AND """
+                + publishedPastCut)
+            .formatted(schema, "\"%s\".workflow_events.key".formatted(schema));
+    try (var stmt = conn.prepareStatement(unpublishSql)) {
+      stmt.setString(1, workflowId);
+      stmt.setString(2, workflowId);
+      stmt.setInt(3, startStep);
+      stmt.executeUpdate();
     }
-    try (var conn = ctx.getConnection()) {
-      readRewindableState(conn, ctx.schema(), workflowId);
+
+    // ...then restore those keys to the last value published before the cut, if any.
+    var restoreSql =
+        ("""
+          INSERT INTO "%1$s".workflow_events (workflow_uuid, key, value, serialization)
+          SELECT surviving.workflow_uuid, surviving.key, surviving.value,
+                 surviving.serialization
+          FROM (
+            SELECT weh.workflow_uuid, weh.key, weh.value, weh.serialization,
+                   ROW_NUMBER() OVER (PARTITION BY weh.key ORDER BY weh.function_id DESC)
+                     AS rn
+            FROM "%1$s".workflow_events_history weh
+            WHERE weh.workflow_uuid = ? AND weh.function_id < ? AND """
+                + publishedPastCut
+                + """
+          ) surviving
+          WHERE surviving.rn = 1
+        """)
+            .formatted(schema, "weh.key");
+    try (var stmt = conn.prepareStatement(restoreSql)) {
+      stmt.setString(1, workflowId);
+      stmt.setInt(2, startStep);
+      stmt.setString(3, workflowId);
+      stmt.setInt(4, startStep);
+      stmt.executeUpdate();
+    }
+
+    StreamsDAO.deleteCloseSentinels(conn, schema, workflowId, startStep);
+
+    for (var table : List.of("operation_outputs", "workflow_events_history")) {
+      var deleteSql =
+          """
+            DELETE FROM "%s".%s WHERE workflow_uuid = ? AND function_id >= ?
+          """
+              .formatted(schema, table);
+      try (var stmt = conn.prepareStatement(deleteSql)) {
+        stmt.setString(1, workflowId);
+        stmt.setInt(2, startStep);
+        stmt.executeUpdate();
+      }
+    }
+
+    var notificationsSql =
+        """
+          DELETE FROM "%s".notifications
+          WHERE destination_uuid = ?
+            AND (consumed_by_function_id >= ? OR consumed = FALSE)
+        """
+            .formatted(schema);
+    try (var stmt = conn.prepareStatement(notificationsSql)) {
+      stmt.setString(1, workflowId);
+      stmt.setInt(2, startStep);
+      stmt.executeUpdate();
+    }
+
+    var outputSql =
+        """
+          DELETE FROM "%s".workflow_output WHERE workflow_uuid = ?
+        """
+            .formatted(schema);
+    try (var stmt = conn.prepareStatement(outputSql)) {
+      stmt.setString(1, workflowId);
+      stmt.executeUpdate();
+    }
+
+    // Re-enqueue. The legacy output and error columns are cleared too: reads fall back to
+    // them when there is no workflow_output row, so a value left there would be returned
+    // as the rewound workflow's result. Re-asserting the status read above keeps a
+    // workflow that moved on underneath this transaction from being resurrected.
+    var setVersion = options.applicationVersion() != null ? ", application_version = ?" : "";
+    var enqueueSql =
+        """
+          UPDATE "%1$s".workflow_status
+          SET status = ?, owner_xid = NULL, queue_name = COALESCE(?, queue_name, ?),
+              queue_partition_key = COALESCE(?, queue_partition_key),
+              recovery_attempts = 0, workflow_deadline_epoch_ms = NULL,
+              deduplication_id = NULL, suspend_key = NULL, started_at_epoch_ms = NULL,
+              completed_at = NULL,
+              output = NULL, error = NULL, updated_at = %2$s%3$s
+          WHERE workflow_uuid = ? AND status = ?
+        """
+            .formatted(schema, SystemDatabase.NOW_EPOCH_MS, setVersion);
+    try (var stmt = conn.prepareStatement(enqueueSql)) {
+      int i = 1;
+      stmt.setString(i++, WorkflowState.ENQUEUED.name());
+      stmt.setString(i++, options.queueName());
+      stmt.setString(i++, Constants.DBOS_INTERNAL_QUEUE);
+      stmt.setString(i++, options.queuePartitionKey());
+      if (options.applicationVersion() != null) {
+        stmt.setString(i++, options.applicationVersion());
+      }
+      stmt.setString(i++, workflowId);
+      stmt.setString(i++, state.name());
+      if (stmt.executeUpdate() != 1) {
+        throw new IllegalStateException(
+            "Workflow %s changed status while being rewound; retry the rewind"
+                .formatted(workflowId));
+      }
     }
   }
 
-  private static WorkflowState readRewindableState(
-      Connection conn, String schema, String workflowId) throws SQLException {
-    var state = getWorkflowState(conn, schema, workflowId);
-    if (state == null) {
-      throw new DBOSNonExistentWorkflowException(workflowId);
+  /**
+   * Checks that every workflow can be rewound, without changing anything: each must exist and be in
+   * a terminal state. A rewind repeats this check in its own transaction; this one lets a caller
+   * refuse before touching anything outside the system database.
+   */
+  public static void checkRewindable(DbContext ctx, List<String> workflowIds) throws SQLException {
+    if (workflowIds.isEmpty()) {
+      return;
     }
-    if (state.isActive()) {
-      throw new IllegalStateException(
-          ("Cannot rewind %s (%s): only a workflow in a terminal state can be rewound, so cancel it"
-                  + " first")
-              .formatted(workflowId, state));
+    try (var conn = ctx.getConnection()) {
+      readRewindableStates(conn, ctx.schema(), workflowIds);
     }
-    return state;
+  }
+
+  /**
+   * Each workflow's state, refusing, in the order given, the first that is missing or not in a
+   * terminal state.
+   */
+  private static Map<String, WorkflowState> readRewindableStates(
+      Connection conn, String schema, List<String> workflowIds) throws SQLException {
+    var sql =
+        """
+        SELECT workflow_uuid, status FROM "%s".workflow_status WHERE workflow_uuid = ANY(?)
+        """
+            .formatted(schema);
+    var found = new HashMap<String, WorkflowState>();
+    try (var stmt = conn.prepareStatement(sql)) {
+      Array array = conn.createArrayOf("text", workflowIds.toArray(String[]::new));
+      try {
+        stmt.setArray(1, array);
+        try (var rs = stmt.executeQuery()) {
+          while (rs.next()) {
+            found.put(
+                rs.getString("workflow_uuid"),
+                WorkflowState.fromStatusValue(rs.getString("status")));
+          }
+        }
+      } finally {
+        array.free();
+      }
+    }
+    for (var workflowId : workflowIds) {
+      var state = found.get(workflowId);
+      if (state == null) {
+        throw new DBOSNonExistentWorkflowException(workflowId);
+      }
+      if (!state.isTerminal()) {
+        throw new IllegalStateException(
+            ("Cannot rewind %s (%s): only a workflow in a terminal state can be rewound, so cancel"
+                    + " it first")
+                .formatted(workflowId, state));
+      }
+    }
+    return found;
   }
 
   /**

@@ -13,6 +13,7 @@ import dev.dbos.transact.internal.StepCheckpointStore;
 import dev.dbos.transact.internal.Validation;
 import dev.dbos.transact.internal.WorkflowRegistry;
 import dev.dbos.transact.migrations.MigrationManager;
+import dev.dbos.transact.spi.WorkflowRewind;
 import dev.dbos.transact.workflow.Debouncer;
 import dev.dbos.transact.workflow.ForkOptions;
 import dev.dbos.transact.workflow.ListWorkflowsInput;
@@ -230,9 +231,11 @@ public class DBOS implements AutoCloseable {
    * fields that are present in {@code options} are written; absent fields are left unchanged.
    *
    * <p>Setting {@code concurrency} or {@code workerConcurrency} to 0 pauses the queue: nothing more
-   * is dequeued from it until the limit is raised again. A queue with a per-partition concurrency
-   * limit cannot be paused this way, since that limit must be at least 1 and may not exceed the
-   * queue-wide ones.
+   * is dequeued from it until the limit is raised again. A narrower limit may not exceed a wider
+   * one, and the per-partition concurrency limits must be at least 1, so {@code workerConcurrency}
+   * can be 0 unless {@code partitionWorkerConcurrency} is set, and {@code concurrency} can be 0
+   * only if {@code workerConcurrency} is 0 or unset and neither per-partition concurrency limit is
+   * set.
    *
    * @param name Queue name
    * @param options Fields to update
@@ -1264,7 +1267,9 @@ public class DBOS implements AutoCloseable {
    */
   public <T, E extends Exception> @NonNull WorkflowHandle<T, E> rewindWorkflow(
       @NonNull String workflowId, int startStep, @NonNull RewindOptions options) {
-    return ensureLaunched("rewindWorkflow").rewindWorkflow(workflowId, startStep, options);
+    var executor = ensureLaunched("rewindWorkflow");
+    executor.rewindWorkflows(List.of(new WorkflowRewind(workflowId, startStep)), options);
+    return executor.retrieveWorkflow(workflowId);
   }
 
   /**
