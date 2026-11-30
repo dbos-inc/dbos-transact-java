@@ -812,7 +812,8 @@ public class QueuesDAO {
   }
 
   /**
-   * Returns the given executors' PENDING workflows to their queues, and reports which rows moved.
+   * Returns the given executors' PENDING workflows to their queues, from {@code appVersion} only
+   * when it is not null, and reports which rows moved, by the executor they were taken from.
    *
    * <p>This is the whole of recovery. A workflow whose executor is gone goes back to ENQUEUED -- on
    * the internal queue if it never had one of its own -- and whichever executor next polls that
@@ -824,8 +825,11 @@ public class QueuesDAO {
    * <p>The internal queue has no concurrency limit, here as in every other SDK, so a workflow that
    * was never queued stays unthrottled by choice rather than by oversight.
    */
-  public static List<String> reenqueueForRecovery(
-      DbContext ctx, List<String> executorIds, String appVersion, String recoveryQueueName)
+  public static Map<String, List<String>> reenqueueForRecovery(
+      DbContext ctx,
+      List<String> executorIds,
+      @Nullable String appVersion,
+      String recoveryQueueName)
       throws SQLException {
 
     if (executorIds.isEmpty()) {
@@ -844,9 +848,9 @@ public class QueuesDAO {
               queue_name = COALESCE(NULLIF(queue_name, ''), ?)
           WHERE status = ?
             AND executor_id = ANY(?)
-            AND application_version = ?
         """
                 .formatted(ctx.schema(), SystemDatabase.NOW_EPOCH_MS)
+            + (appVersion == null ? "" : " AND application_version = ?")
             + ctx.andAppScope()
             + " RETURNING workflow_uuid";
 
@@ -857,8 +861,11 @@ public class QueuesDAO {
       stmt.setString(2, recoveryQueueName);
       stmt.setString(3, WorkflowState.PENDING.name());
       stmt.setArray(4, executorIdArray);
-      stmt.setString(5, appVersion);
-      ctx.bindAppScope(stmt, 6);
+      int index = 5;
+      if (appVersion != null) {
+        stmt.setString(index++, appVersion);
+      }
+      ctx.bindAppScope(stmt, index);
 
       var workflowIds = new ArrayList<String>();
       try (ResultSet rs = stmt.executeQuery()) {

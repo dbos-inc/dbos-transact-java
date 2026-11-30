@@ -1446,9 +1446,12 @@ public class SystemDatabase implements AutoCloseable {
                 caller));
   }
 
-  /** Returns the given executors' PENDING workflows to their queues; reports which rows moved. */
-  public List<String> reenqueueForRecovery(
-      List<String> executorIds, String appVersion, String recoveryQueueName) {
+  /**
+   * Returns the given executors' PENDING workflows to their queues, from {@code appVersion} only
+   * when it is not null; reports which rows moved, by executor.
+   */
+  public Map<String, List<String>> reenqueueForRecovery(
+      List<String> executorIds, @Nullable String appVersion, String recoveryQueueName) {
     return dbRetry(
         () -> QueuesDAO.reenqueueForRecovery(ctx, executorIds, appVersion, recoveryQueueName));
   }
