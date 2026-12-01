@@ -859,11 +859,11 @@ public class QueuesDAO {
     try (Connection connection = ctx.getConnection();
         PreparedStatement stmt = connection.prepareStatement(sql)) {
       Array executorIdArray = connection.createArrayOf("text", executorIds.toArray());
-      stmt.setString(1, WorkflowState.ENQUEUED.name());
-      stmt.setString(2, recoveryQueueName);
-      stmt.setString(3, WorkflowState.PENDING.name());
-      stmt.setArray(4, executorIdArray);
-      int index = 5;
+      int index = 1;
+      stmt.setString(index++, WorkflowState.ENQUEUED.name());
+      stmt.setString(index++, recoveryQueueName);
+      stmt.setString(index++, WorkflowState.PENDING.name());
+      stmt.setArray(index++, executorIdArray);
       if (appVersion != null) {
         stmt.setString(index++, appVersion);
       }
