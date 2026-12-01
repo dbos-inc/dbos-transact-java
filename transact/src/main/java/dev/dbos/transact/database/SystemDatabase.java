@@ -4,6 +4,7 @@ import dev.dbos.transact.Constants;
 import dev.dbos.transact.config.DBOSConfig;
 import dev.dbos.transact.database.dao.ApplicationRenameDAO;
 import dev.dbos.transact.database.dao.ApplicationVersionDAO;
+import dev.dbos.transact.database.dao.BatchEnqueueDAO;
 import dev.dbos.transact.database.dao.ExternalStateDAO;
 import dev.dbos.transact.database.dao.NotificationsDAO;
 import dev.dbos.transact.database.dao.QueuesDAO;
@@ -858,6 +859,11 @@ public class SystemDatabase implements AutoCloseable {
    * @throws IllegalStateException if the system database has been closed
    */
   private <T> T dbOnce(SqlSupplier<T> supplier) {
+    return dbOnce("a queue poll", supplier);
+  }
+
+  /** As {@link #dbOnce(SqlSupplier)}, for {@code operation}, which names it in the log. */
+  private <T> T dbOnce(String operation, SqlSupplier<T> supplier) {
     if (closed.get()) {
       throw new IllegalStateException("SystemDatabase is closed");
     }
@@ -865,7 +871,7 @@ public class SystemDatabase implements AutoCloseable {
       return supplier.get();
     } catch (SQLException e) {
       if (classify(e) == Failure.CONNECTION && evictsPool(e)) {
-        logger.warn("Connection error on a queue poll, resetting client pool", e);
+        logger.warn("Connection error on {}, resetting client pool", operation, e);
         softEvictPool();
       }
       throw new DBOSSystemDatabaseException(e);
@@ -1012,6 +1018,16 @@ public class SystemDatabase implements AutoCloseable {
                 creatorXid,
                 workflowIdReusePolicy,
                 parent));
+  }
+
+  /**
+   * Inserts these ENQUEUED workflows in one transaction, skipping IDs that already exist, and
+   * returns the IDs inserted. Not retried: the caller retries.
+   */
+  public Set<String> enqueueWorkflows(List<WorkflowStatusInternal> statuses) {
+    return dbOnce(
+        "enqueueWorkflows",
+        () -> BatchEnqueueDAO.enqueueWorkflows(ctx, createdAtCursors, statuses));
   }
 
   /**
