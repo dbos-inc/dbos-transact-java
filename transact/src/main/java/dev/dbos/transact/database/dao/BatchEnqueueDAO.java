@@ -250,6 +250,7 @@ public class BatchEnqueueDAO {
         stmt.setString(idx++, status.className());
         stmt.setString(idx++, status.instanceName());
         stmt.setString(idx++, status.queueName());
+        stmt.setInt(idx++, Objects.requireNonNullElse(status.priority(), 0));
         stmt.setString(idx++, status.queuePartitionKey());
         stmt.setString(idx++, status.authenticatedUser());
         stmt.setString(idx++, status.assumedRole());
@@ -262,6 +263,8 @@ public class BatchEnqueueDAO {
         stmt.setString(idx++, status.appVersion());
         stmt.setString(idx++, status.appId());
         if (r.createdAt() != null) {
+          // created_at, then updated_at.
+          stmt.setLong(idx++, r.createdAt());
           stmt.setLong(idx++, r.createdAt());
         }
         stmt.setObject(idx++, status.timeoutMs(), Types.BIGINT);
@@ -305,6 +308,7 @@ public class BatchEnqueueDAO {
       for (var status : chunk) {
         stmt.setString(idx++, status.workflowId());
         stmt.setString(idx++, status.inputs());
+        stmt.setLong(idx++, createdAt.get(status.workflowId()));
       }
       stmt.executeUpdate();
     }

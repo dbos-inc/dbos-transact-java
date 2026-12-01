@@ -667,6 +667,78 @@ class BatchEnqueueTest {
   }
 
   @Test
+  void writesEveryColumnOfAPreparedRow() throws Exception {
+    var deadline = Instant.ofEpochMilli(4_102_444_800_000L);
+    var status =
+        WorkflowStatusInternalBuilder.create("columns-0")
+            .workflowName("wf")
+            .className("Cls")
+            .instanceName("inst")
+            .queueName("unpolled-columns")
+            .queuePartitionKey("pk")
+            .priority(7)
+            .authenticatedUser("alice")
+            .assumedRole("admin")
+            .authenticatedRoles("admin", "user")
+            .inputs("\"payload\"")
+            .executorId("exec-1")
+            .appVersion("v9")
+            .appId("app-1")
+            .timeout(Duration.ofSeconds(30))
+            .deadline(deadline)
+            .parentWorkflowId("parent-1")
+            .serialization("java_jackson")
+            .attributes(Map.of("a", "b"))
+            .scheduleName("sched")
+            .build();
+    assertEquals(Set.of("columns-0"), sysdb.enqueueWorkflows(List.of(status)));
+
+    try (var conn = dataSource.getConnection();
+        var stmt =
+            conn.prepareStatement(
+                "SELECT s.*, i.inputs AS input_payload, i.retention_timestamp"
+                    + " FROM dbos.workflow_status s"
+                    + " JOIN dbos.workflow_input i ON i.workflow_uuid = s.workflow_uuid"
+                    + " WHERE s.workflow_uuid = ?")) {
+      stmt.setString(1, "columns-0");
+      try (var rs = stmt.executeQuery()) {
+        assertTrue(rs.next());
+        assertEquals("ENQUEUED", rs.getString("status"));
+        assertEquals("wf", rs.getString("name"));
+        assertEquals("Cls", rs.getString("class_name"));
+        assertEquals("inst", rs.getString("config_name"));
+        assertEquals("unpolled-columns", rs.getString("queue_name"));
+        assertEquals("pk", rs.getString("queue_partition_key"));
+        assertEquals(7, rs.getInt("priority"));
+        assertEquals("alice", rs.getString("authenticated_user"));
+        assertEquals("admin", rs.getString("assumed_role"));
+        assertEquals("[\"admin\",\"user\"]", rs.getString("authenticated_roles"));
+        assertEquals("exec-1", rs.getString("executor_id"));
+        assertEquals("v9", rs.getString("application_version"));
+        assertEquals("app-1", rs.getString("application_id"));
+        assertEquals(30_000L, rs.getLong("workflow_timeout_ms"));
+        assertEquals(deadline.toEpochMilli(), rs.getLong("workflow_deadline_epoch_ms"));
+        assertEquals("parent-1", rs.getString("parent_workflow_id"));
+        assertEquals("java_jackson", rs.getString("serialization"));
+        assertTrue(rs.getString("attributes").contains("\"a\""));
+        assertEquals("sched", rs.getString("schedule_name"));
+        assertEquals(dbosConfig.appName(), rs.getString("application_name"));
+        assertEquals(0, rs.getInt("recovery_attempts"));
+        assertNull(rs.getString("deduplication_id"));
+        assertNull(rs.getObject("delay_until_epoch_ms"));
+        assertNull(rs.getString("owner_xid"));
+        assertNull(rs.getString("creator_xid"));
+        assertFalse(rs.getBoolean("is_debounced"));
+        assertNull(rs.getString("inputs"));
+        assertEquals("\"payload\"", rs.getString("input_payload"));
+        long createdAt = rs.getLong("created_at");
+        assertEquals(createdAt, rs.getLong("updated_at"));
+        assertEquals(createdAt, rs.getLong("retention_timestamp"));
+      }
+    }
+  }
+
+  @Test
   void aLeftoverInputRowIsReplacedAndStampedAfresh() throws Exception {
     // A deleted workflow's input, not yet swept.
     execute(
