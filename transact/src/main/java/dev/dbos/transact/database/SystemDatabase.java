@@ -4,6 +4,7 @@ import dev.dbos.transact.Constants;
 import dev.dbos.transact.config.DBOSConfig;
 import dev.dbos.transact.database.dao.ApplicationRenameDAO;
 import dev.dbos.transact.database.dao.ApplicationVersionDAO;
+import dev.dbos.transact.database.dao.BatchEnqueueDAO;
 import dev.dbos.transact.database.dao.ExternalStateDAO;
 import dev.dbos.transact.database.dao.NotificationsDAO;
 import dev.dbos.transact.database.dao.QueuesDAO;
@@ -116,6 +117,8 @@ public class SystemDatabase implements AutoCloseable {
 
   private final DbContext ctx;
   private final boolean created;
+  // The batch enqueue's created_at cursor of each (queue, partition key).
+  private final Map<BatchEnqueueDAO.CursorKey, Long> createdAtCursors = new HashMap<>();
 
   private final AtomicBoolean closed = new AtomicBoolean(false);
   // See reachesThisDatabase: this database's identity, read at start and refreshed periodically
@@ -858,6 +861,11 @@ public class SystemDatabase implements AutoCloseable {
    * @throws IllegalStateException if the system database has been closed
    */
   private <T> T dbOnce(SqlSupplier<T> supplier) {
+    return dbOnce("a queue poll", supplier);
+  }
+
+  /** As {@link #dbOnce(SqlSupplier)}, for {@code operation}, which names it in the log. */
+  private <T> T dbOnce(String operation, SqlSupplier<T> supplier) {
     if (closed.get()) {
       throw new IllegalStateException("SystemDatabase is closed");
     }
@@ -865,7 +873,7 @@ public class SystemDatabase implements AutoCloseable {
       return supplier.get();
     } catch (SQLException e) {
       if (classify(e) == Failure.CONNECTION && evictsPool(e)) {
-        logger.warn("Connection error on a queue poll, resetting client pool", e);
+        logger.warn("Connection error on {}, resetting client pool", operation, e);
         softEvictPool();
       }
       throw new DBOSSystemDatabaseException(e);
@@ -918,10 +926,10 @@ public class SystemDatabase implements AutoCloseable {
    * The database's clock in epoch milliseconds as the statement evaluates it, for a {@link
    * DatabaseTime} reading. Unlike {@link #NOW_EPOCH_MS}, which is the transaction's start, it
    * includes the time the statement spent before returning, such as a wait on a lock, so a deadline
-   * measured from the reading is not pushed out by that wait. Never inlined as a row's stamp: rows
-   * take {@link #NOW_EPOCH_MS}, so one transaction's stamps agree. A reading's value is recorded
-   * where a step's time is set from it: a durable sleep's wake time, a recv's or getEvent's
-   * deadline, and the stamps of those steps.
+   * measured from the reading is not pushed out by that wait. Inlined as a row's stamp only by the
+   * batch enqueue, for a row with no partition key: other rows take {@link #NOW_EPOCH_MS}, so one
+   * transaction's stamps agree. A reading's value is recorded where a step's time is set from it: a
+   * durable sleep's wake time, a recv's or getEvent's deadline, and the stamps of those steps.
    */
   public static final String CLOCK_TIMESTAMP_EPOCH_MS =
       "(EXTRACT(epoch FROM clock_timestamp()) * 1000.0)::bigint";
@@ -1012,6 +1020,23 @@ public class SystemDatabase implements AutoCloseable {
                 creatorXid,
                 workflowIdReusePolicy,
                 parent));
+  }
+
+  /**
+   * Inserts these ENQUEUED workflows in one transaction, skipping IDs that already exist, and
+   * returns the IDs inserted. Not retried: the caller retries.
+   */
+  public Set<String> enqueueWorkflows(List<WorkflowStatusInternal> statuses) {
+    return dbOnce(
+        "enqueueWorkflows",
+        () -> BatchEnqueueDAO.enqueueWorkflows(ctx, createdAtCursors, statuses));
+  }
+
+  // For tests in this package.
+  Map<BatchEnqueueDAO.CursorKey, Long> createdAtCursors() {
+    synchronized (createdAtCursors) {
+      return Map.copyOf(createdAtCursors);
+    }
   }
 
   /**
