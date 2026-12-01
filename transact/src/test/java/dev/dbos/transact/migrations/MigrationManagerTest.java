@@ -1058,7 +1058,7 @@ class MigrationManagerTest {
       assertTrue(
           indexdef.contains("(application_name ASC, completed_at ASC, workflow_uuid ASC)"),
           indexdef);
-      assertTrue(indexdef.contains("WHERE archive_pending IS true"), indexdef);
+      assertTrue(indexdef.contains("WHERE (archive_pending IS true)"), indexdef);
     } else {
       assertTrue(indexdef.contains("(application_name, completed_at, workflow_uuid)"), indexdef);
       assertTrue(indexdef.contains("WHERE (archive_pending IS TRUE)"), indexdef);
