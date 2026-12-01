@@ -117,6 +117,8 @@ public class SystemDatabase implements AutoCloseable {
 
   private final DbContext ctx;
   private final boolean created;
+  // The batch enqueue's created_at cursor of each (queue, partition key).
+  private final Map<BatchEnqueueDAO.CursorKey, Long> createdAtCursors = new HashMap<>();
 
   private final AtomicBoolean closed = new AtomicBoolean(false);
   // See reachesThisDatabase: this database's identity, read at start and refreshed periodically
@@ -1028,6 +1030,13 @@ public class SystemDatabase implements AutoCloseable {
     return dbOnce(
         "enqueueWorkflows",
         () -> BatchEnqueueDAO.enqueueWorkflows(ctx, createdAtCursors, statuses));
+  }
+
+  // For tests in this package.
+  Map<BatchEnqueueDAO.CursorKey, Long> createdAtCursors() {
+    synchronized (createdAtCursors) {
+      return Map.copyOf(createdAtCursors);
+    }
   }
 
   /**

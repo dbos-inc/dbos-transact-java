@@ -33,8 +33,13 @@ public class BatchEnqueueDAO {
   // Rows per statement, well under the bind-parameter limit at 23 parameters a row.
   static final int CHUNK_SIZE = 500;
 
+  public record CursorKey(String queueName, String partitionKey) {}
+
   // A row of the batch, with its reserved created_at, or null for the statement's clock.
   private record Row(WorkflowStatusInternal status, @Nullable Long createdAt) {}
+
+  // The database's clock in epoch ms, and the seeds the read returned with it.
+  private record ClockRead(long nowMs, Map<CursorKey, Long> seeds) {}
 
   public static Set<String> enqueueWorkflows(
       DbContext ctx, Map<CursorKey, Long> cursors, List<WorkflowStatusInternal> statuses)
@@ -55,6 +60,46 @@ public class BatchEnqueueDAO {
     }
     if (statuses.isEmpty()) {
       return Set.of();
+    }
+
+    var batchKeys = new LinkedHashSet<CursorKey>();
+    for (var status : statuses) {
+      if (status.queuePartitionKey() != null) {
+        batchKeys.add(new CursorKey(status.queueName(), status.queuePartitionKey()));
+      }
+    }
+    List<CursorKey> unseen;
+    synchronized (cursors) {
+      unseen = batchKeys.stream().filter(k -> !cursors.containsKey(k)).toList();
+    }
+    // One read, outside the insert's transaction, whether or not there are keys to seed; none for a
+    // batch with no keyed row.
+    var clock = batchKeys.isEmpty() ? null : readClock(ctx, unseen);
+
+    // Each key's range is reserved and its cursor moved past it before the insert, so concurrent
+    // batches get disjoint ranges, and a batch that fails or loses its acknowledgement leaves a
+    // gap.
+    var rows = new ArrayList<Row>(statuses.size());
+    synchronized (cursors) {
+      // max() keeps a seed from moving back a cursor a concurrent batch already set.
+      if (clock != null) {
+        clock.seeds().forEach((key, max) -> cursors.merge(key, max + 1, Math::max));
+      }
+      var nextForKey = new HashMap<CursorKey, Long>();
+      for (var status : statuses) {
+        if (status.queuePartitionKey() == null) {
+          rows.add(new Row(status, null));
+          continue;
+        }
+        var key = new CursorKey(status.queueName(), status.queuePartitionKey());
+        var value = nextForKey.get(key);
+        if (value == null) {
+          value = Math.max(Objects.requireNonNull(clock).nowMs(), cursors.getOrDefault(key, 0L));
+        }
+        rows.add(new Row(status, value));
+        nextForKey.put(key, value + 1);
+      }
+      cursors.putAll(nextForKey);
     }
 
     try (var conn = ctx.getConnection()) {
@@ -79,6 +124,58 @@ public class BatchEnqueueDAO {
       return WorkflowState.PENDING;
     }
     return status.delay() != null ? WorkflowState.DELAYED : WorkflowState.ENQUEUED;
+  }
+
+  // The database's clock, as the single insert reads now(), and with it the highest created_at
+  // among each unseen key's ENQUEUED and PENDING rows.
+  private static ClockRead readClock(DbContext ctx, List<CursorKey> unseen) throws SQLException {
+    var seeds = new HashMap<CursorKey, Long>();
+    var sql =
+        new StringBuilder("SELECT NULL::text, NULL::text, ").append(SystemDatabase.NOW_EPOCH_MS);
+    if (!unseen.isEmpty()) {
+      // One arm per status, so the partitioned dequeue index can seek on each.
+      var arm =
+          """
+            SELECT queue_name, queue_partition_key, MAX(created_at)
+            FROM "%s".workflow_status
+            WHERE queue_name = ANY(?) AND queue_partition_key = ANY(?) AND status = ?
+            GROUP BY queue_name, queue_partition_key
+          """
+              .formatted(ctx.schema());
+      sql.append(" UNION ALL ").append(arm).append(" UNION ALL ").append(arm);
+    }
+    var requested = new HashSet<>(unseen);
+    Long nowMs = null;
+    try (var conn = ctx.getConnection();
+        var stmt = conn.prepareStatement(sql.toString())) {
+      if (!unseen.isEmpty()) {
+        var queueNames = unseen.stream().map(CursorKey::queueName).distinct().toArray();
+        var partitionKeys = unseen.stream().map(CursorKey::partitionKey).distinct().toArray();
+        int idx = 1;
+        for (var status : List.of(WorkflowState.ENQUEUED, WorkflowState.PENDING)) {
+          stmt.setArray(idx++, conn.createArrayOf("text", queueNames));
+          stmt.setArray(idx++, conn.createArrayOf("text", partitionKeys));
+          stmt.setString(idx++, status.name());
+        }
+      }
+      try (var rs = stmt.executeQuery()) {
+        while (rs.next()) {
+          var queueName = rs.getString(1);
+          long value = rs.getLong(3);
+          boolean noValue = rs.wasNull();
+          if (queueName == null) {
+            nowMs = value;
+            continue;
+          }
+          var key = new CursorKey(queueName, rs.getString(2));
+          // The two ANY lists cross, so a pair the batch did not ask for can come back.
+          if (!noValue && requested.contains(key)) {
+            seeds.merge(key, value, Math::max);
+          }
+        }
+      }
+    }
+    return new ClockRead(Objects.requireNonNull(nowMs, "no database clock read"), seeds);
   }
 
   private static Map<String, Long> insertBatch(DbContext ctx, Connection conn, List<Row> rows)
@@ -117,6 +214,7 @@ public class BatchEnqueueDAO {
       throws SQLException {
     // A keyed row: its reserved value. An unkeyed row: the statement's clock, read once for the
     // statement.
+    var keyed = "?::bigint";
     var unkeyed = "(SELECT statement_ms FROM statement_clock)";
     var row =
         "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, %1$s, %1$s, 0, ?, ?, ?, ?, ?::jsonb, ?, ?)";
@@ -163,6 +261,9 @@ public class BatchEnqueueDAO {
         stmt.setString(idx++, status.executorId());
         stmt.setString(idx++, status.appVersion());
         stmt.setString(idx++, status.appId());
+        if (r.createdAt() != null) {
+          stmt.setLong(idx++, r.createdAt());
+        }
         stmt.setObject(idx++, status.timeoutMs(), Types.BIGINT);
         stmt.setObject(idx++, status.deadlineEpochMs(), Types.BIGINT);
         stmt.setString(idx++, status.parentWorkflowId());
