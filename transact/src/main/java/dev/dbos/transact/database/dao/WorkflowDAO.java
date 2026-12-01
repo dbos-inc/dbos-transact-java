@@ -288,14 +288,119 @@ public class WorkflowDAO {
         """
             .formatted(ctx.schema(), SystemDatabase.NOW_EPOCH_MS);
 
-    try (Connection conn = ctx.getConnection();
-        PreparedStatement stmt = conn.prepareStatement(sql)) {
-      stmt.setString(1, WorkflowState.MAX_RECOVERY_ATTEMPTS_EXCEEDED.name());
-      stmt.setArray(2, conn.createArrayOf("text", workflowIds.toArray()));
-      stmt.setString(3, WorkflowState.PENDING.name());
-      stmt.setInt(4, minRecoveryAttempts);
-      stmt.executeUpdate();
+    completeWakingWaiters(
+        ctx,
+        sql,
+        (conn, stmt) -> {
+          stmt.setString(1, WorkflowState.MAX_RECOVERY_ATTEMPTS_EXCEEDED.name());
+          stmt.setArray(2, conn.createArrayOf("text", workflowIds.toArray()));
+          stmt.setString(3, WorkflowState.PENDING.name());
+          stmt.setInt(4, minRecoveryAttempts);
+        });
+  }
+
+  /** Binds a completing UPDATE's parameters. */
+  @FunctionalInterface
+  private interface CompletionBinder {
+    void bind(Connection conn, PreparedStatement stmt) throws SQLException;
+  }
+
+  /** Runs a completing UPDATE and returns the IDs it completed, waking their result waiters. */
+  private static List<String> completeWakingWaiters(
+      DbContext ctx, String update, CompletionBinder binder) throws SQLException {
+    try (var conn = ctx.getConnection()) {
+      return ctx.isCockroach()
+          ? complete(ctx, conn, update, binder)
+          : SqlTransaction.call(conn, c -> complete(ctx, c, update, binder));
     }
+  }
+
+  /** As {@link #completeWakingWaiters}, on {@code conn}, in its transaction. */
+  private static List<String> complete(
+      DbContext ctx, Connection conn, String update, CompletionBinder binder) throws SQLException {
+    var wakes = !ctx.isCockroach();
+    var sql =
+        update
+            + (wakes ? " RETURNING workflow_uuid, result_waiter_ids" : " RETURNING workflow_uuid");
+    var completed = new ArrayList<String>();
+    var waiters = new LinkedHashMap<String, List<String>>();
+    try (var stmt = conn.prepareStatement(sql)) {
+      binder.bind(conn, stmt);
+      try (var rs = stmt.executeQuery()) {
+        while (rs.next()) {
+          var workflowId = rs.getString(1);
+          completed.add(workflowId);
+          if (wakes) {
+            waiters.put(workflowId, resultWaiterIds(rs.getArray(2)));
+          }
+        }
+      }
+    }
+    if (wakes) {
+      wakeResultWaiters(conn, ctx.schema(), waiters);
+    }
+    return completed;
+  }
+
+  /** Makes due the waiters suspended on each completed workflow, keyed by its ID. */
+  static void wakeResultWaiters(Connection conn, String schema, Map<String, List<String>> waiters)
+      throws SQLException {
+    if (waiters.values().stream().allMatch(List::isEmpty)) {
+      return;
+    }
+    var sql = wakeResultWaitersSql(schema);
+    try (var stmt = conn.prepareStatement(sql)) {
+      for (var entry : waiters.entrySet()) {
+        if (entry.getValue().isEmpty()) {
+          continue;
+        }
+        stmt.setString(1, Constants.resultSuspendKey(entry.getKey()));
+        stmt.setString(2, Constants.DBOS_WAIT_FIRST_SUSPEND_KEY);
+        stmt.setArray(3, conn.createArrayOf("text", entry.getValue().toArray()));
+        stmt.addBatch();
+      }
+      stmt.executeBatch();
+    }
+  }
+
+  /**
+   * A row's {@code result_waiter_ids}, which a client or a peer can write: anything but a
+   * one-dimensional array of text reads as no waiters, and NULL elements are dropped.
+   */
+  static List<String> resultWaiterIds(@Nullable Array listed) throws SQLException {
+    if (listed == null) {
+      return List.of();
+    }
+    try {
+      if (!(listed.getArray() instanceof Object[] elements)) {
+        return List.of();
+      }
+      var ids = new ArrayList<String>(elements.length);
+      for (var element : elements) {
+        if (element instanceof String id) {
+          ids.add(id);
+        } else if (element != null) {
+          return List.of();
+        }
+      }
+      return ids;
+    } finally {
+      listed.free();
+    }
+  }
+
+  // Parameters: the completed workflow's result key, the wait-first key, the listed waiters.
+  static String wakeResultWaitersSql(String schema) {
+    // Tested in SET, not WHERE: a suspend committed while this waited on a row's lock is re-read
+    // only for rows WHERE matched, and the planner cannot scan idx_workflow_status_suspended.
+    return """
+          UPDATE "%s".workflow_status
+          SET delay_until_epoch_ms = CASE
+              WHEN status = 'SUSPENDED' AND (suspend_key = ? OR suspend_key = ?) THEN 0
+              ELSE delay_until_epoch_ms END
+          WHERE workflow_uuid = ANY(?)
+        """
+        .formatted(schema);
   }
 
   record InsertWorkflowResult(
@@ -512,6 +617,7 @@ public class WorkflowDAO {
   private static boolean updateWorkflowOutcome(
       Connection conn,
       String schema,
+      boolean wakes,
       String workflowId,
       WorkflowState status,
       String output,
@@ -529,15 +635,17 @@ public class WorkflowDAO {
     }
 
     // The write is itself the fence: it lands only while this execution still owns the workflow,
-    // and it releases the workflow, as every terminal transition does.
+    // and it releases the workflow, as every terminal transition does. It returns the workflow's
+    // result waiters, which the transaction then wakes.
     var sql =
         """
           UPDATE "%1$s".workflow_status
           SET status = ?, updated_at = %2$s, completed_at = %2$s, deduplication_id = NULL,
               owner_xid = NULL
           WHERE workflow_uuid = ? AND status = ? AND owner_xid = ?
+          RETURNING %3$s
         """
-            .formatted(schema, SystemDatabase.NOW_EPOCH_MS);
+            .formatted(schema, SystemDatabase.NOW_EPOCH_MS, wakes ? "result_waiter_ids" : "1");
 
     try (var stmt = conn.prepareStatement(sql)) {
       stmt.setString(1, status.name());
@@ -545,9 +653,14 @@ public class WorkflowDAO {
       stmt.setString(3, WorkflowState.PENDING.name());
       stmt.setString(4, Objects.requireNonNull(ownerXid, "ownerXid"));
 
-      if (stmt.executeUpdate() == 0) {
-        // The outcome was not ours to write, so leave no orphan payload.
-        return false;
+      try (var rs = stmt.executeQuery()) {
+        if (!rs.next()) {
+          // The outcome was not ours to write, so leave no orphan payload.
+          return false;
+        }
+        if (wakes) {
+          wakeResultWaiters(conn, schema, Map.of(workflowId, resultWaiterIds(rs.getArray(1))));
+        }
       }
     }
 
@@ -585,7 +698,9 @@ public class WorkflowDAO {
     try (var conn = ctx.getConnection()) {
       return SqlTransaction.call(
           conn,
-          c -> updateWorkflowOutcome(c, ctx.schema(), workflowId, state, output, error, ownerXid));
+          c ->
+              updateWorkflowOutcome(
+                  c, ctx.schema(), !ctx.isCockroach(), workflowId, state, output, error, ownerXid));
     }
   }
 
@@ -650,6 +765,7 @@ public class WorkflowDAO {
             updateWorkflowOutcome(
                 c,
                 ctx.schema(),
+                !ctx.isCockroach(),
                 initStatus.workflowId(),
                 WorkflowState.ERROR,
                 null,
@@ -1040,11 +1156,14 @@ public class WorkflowDAO {
           WHERE workflow_uuid = ?
         """
             .formatted(ctx.schema(), SystemDatabase.NOW_EPOCH_MS);
-    try (var stmt = conn.prepareStatement(cancelSql)) {
-      stmt.setString(1, WorkflowState.CANCELLED.name());
-      stmt.setString(2, debouncerWorkflowId);
-      stmt.executeUpdate();
-    }
+    complete(
+        ctx,
+        conn,
+        cancelSql,
+        (c, stmt) -> {
+          stmt.setString(1, WorkflowState.CANCELLED.name());
+          stmt.setString(2, debouncerWorkflowId);
+        });
     DebugTriggers.debugTriggerPoint(DebugTriggers.DEBUG_TRIGGER_DEBOUNCE_TAKEOVER);
     if (promised == null) {
       logger.warn(
@@ -1470,7 +1589,6 @@ public class WorkflowDAO {
                 ORDER BY workflow_deadline_epoch_ms
                 LIMIT ?
                 FOR UPDATE SKIP LOCKED)
-           RETURNING workflow_uuid
         """
             .formatted(
                 ctx.schema(),
@@ -1478,20 +1596,15 @@ public class WorkflowDAO {
                 ACTIVE_STATUS_LITERALS,
                 ctx.andAppScope());
 
-    var cancelled = new ArrayList<String>();
-    try (var conn = ctx.getConnection();
-        var stmt = conn.prepareStatement(sql)) {
-      int i = 1;
-      stmt.setString(i++, WorkflowState.CANCELLED.name());
-      i = ctx.bindAppScope(stmt, i);
-      stmt.setInt(i, limit);
-      try (var rs = stmt.executeQuery()) {
-        while (rs.next()) {
-          cancelled.add(rs.getString(1));
-        }
-      }
-    }
-    return cancelled;
+    return completeWakingWaiters(
+        ctx,
+        sql,
+        (conn, stmt) -> {
+          int i = 1;
+          stmt.setString(i++, WorkflowState.CANCELLED.name());
+          i = ctx.bindAppScope(stmt, i);
+          stmt.setInt(i, limit);
+        });
   }
 
   public static List<WorkflowStatus> listWorkflows(DbContext ctx, ListWorkflowsInput input)
@@ -1947,15 +2060,17 @@ public class WorkflowDAO {
         """
             .formatted(ctx.schema(), SystemDatabase.NOW_EPOCH_MS);
 
-    try (Connection conn = ctx.getConnection();
-        PreparedStatement stmt = conn.prepareStatement(sql)) {
-      stmt.setString(1, WorkflowState.CANCELLED.name());
-      stmt.setString(2, workflowId);
-      stmt.setString(3, WorkflowState.SUCCESS.name());
-      stmt.setString(4, WorkflowState.ERROR.name());
-      stmt.setString(5, ownerXid);
-      return stmt.executeUpdate() > 0;
-    }
+    return !completeWakingWaiters(
+            ctx,
+            sql,
+            (conn, stmt) -> {
+              stmt.setString(1, WorkflowState.CANCELLED.name());
+              stmt.setString(2, workflowId);
+              stmt.setString(3, WorkflowState.SUCCESS.name());
+              stmt.setString(4, WorkflowState.ERROR.name());
+              stmt.setString(5, ownerXid);
+            })
+        .isEmpty();
   }
 
   private static void cancelBatch(DbContext ctx, Collection<String> workflowIds)
@@ -1971,20 +2086,27 @@ public class WorkflowDAO {
               updated_at = %2$s,
               completed_at = %2$s
           WHERE workflow_uuid = ANY(?)
-            AND status NOT IN (?, ?)
+            AND status NOT IN (?, ?, ?)
         """
             .formatted(ctx.schema(), SystemDatabase.NOW_EPOCH_MS);
 
-    try (Connection conn = ctx.getConnection();
-        PreparedStatement stmt = conn.prepareStatement(sql)) {
-      Array array = conn.createArrayOf("text", workflowIds.toArray(String[]::new));
-      try {
-        stmt.setString(1, WorkflowState.CANCELLED.name());
-        stmt.setArray(2, array);
-        stmt.setString(3, WorkflowState.SUCCESS.name());
-        stmt.setString(4, WorkflowState.ERROR.name());
-        stmt.executeUpdate();
-      } finally {
+    var arrays = new ArrayList<Array>();
+    try {
+      completeWakingWaiters(
+          ctx,
+          sql,
+          (conn, stmt) -> {
+            var array = conn.createArrayOf("text", workflowIds.toArray(String[]::new));
+            arrays.add(array);
+            stmt.setString(1, WorkflowState.CANCELLED.name());
+            stmt.setArray(2, array);
+            stmt.setString(3, WorkflowState.SUCCESS.name());
+            stmt.setString(4, WorkflowState.ERROR.name());
+            // A repeat cancel would restamp completion and wake stale waiters again.
+            stmt.setString(5, WorkflowState.CANCELLED.name());
+          });
+    } finally {
+      for (var array : arrays) {
         array.free();
       }
     }

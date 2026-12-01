@@ -29,7 +29,12 @@ public class WorkflowHandleDBPoll<T, E extends Exception> implements WorkflowHan
 
   @Override
   public T getResult() throws E {
-    return executor.getResult(this.workflowId, failIfMissing);
+    return getResult(false);
+  }
+
+  @Override
+  public T getResult(boolean suspend) throws E {
+    return executor.getResult(this.workflowId, failIfMissing, suspend);
   }
 
   @Override

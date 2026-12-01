@@ -61,4 +61,9 @@ public class DBTestAccess {
     }
     return ownerXid;
   }
+
+  /** The system database's context, for tests that call its DAOs directly. */
+  public static DbContext context(SystemDatabase sysdb) {
+    return sysdb.context();
+  }
 }

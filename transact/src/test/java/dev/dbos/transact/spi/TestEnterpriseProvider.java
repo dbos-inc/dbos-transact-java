@@ -64,6 +64,12 @@ public final class TestEnterpriseProvider implements EnterpriseProvider {
       }
 
       @Override
+      public void resultSuspend(
+          String workflowId, List<String> awaitedWorkflowIds, String ownerXid) {
+        throw new UnsupportedOperationException("the test provider suspends nothing");
+      }
+
+      @Override
       public void transitionSuspendedWorkflows() {}
     };
   }

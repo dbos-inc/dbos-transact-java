@@ -102,7 +102,9 @@ public class CancelResumeRaceTest {
                             if (idx == 2) boundWfId[0] = (String) psArgs[1];
                           }
                           boolean isTargetStaleWrite =
-                              psMethod.getName().equals("executeUpdate")
+                              // executeQuery: the write returns the workflow's result waiters.
+                              (psMethod.getName().equals("executeUpdate")
+                                      || psMethod.getName().equals("executeQuery"))
                                   && "SUCCESS".equals(boundStatus[0])
                                   && targetWorkflowId.equals(boundWfId[0])
                                   && armed.compareAndSet(true, false);

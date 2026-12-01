@@ -781,6 +781,18 @@ public class SystemDatabase implements AutoCloseable {
   }
 
   /**
+   * For a completion that also wakes its result waiters, except on CockroachDB: it locks the
+   * waiters' rows after its own, so it can deadlock with a multi-row write taking them the other
+   * way. Safe to replay: the completion is guarded on the rows' status, and the wake only makes due
+   * workflows still suspended on it.
+   */
+  private <T> T retryWakingWaiters(String operation, SqlSupplier<T> supplier) {
+    return ctx.isCockroach()
+        ? dbRetry(supplier)
+        : dbRetryIncludingSerializationError(operation, supplier);
+  }
+
+  /**
    * As {@link #dbRetryIncludingSerializationError(String, SqlSupplier)}, for work returning
    * nothing.
    */
@@ -1452,7 +1464,10 @@ public class SystemDatabase implements AutoCloseable {
    */
   public Map<String, List<String>> reenqueueForRecovery(
       List<String> executorIds, @Nullable String appVersion, String recoveryQueueName) {
-    return dbRetry(
+    // One statement guarded on PENDING, so a replay after a deadlock moves only what is still
+    // there to move.
+    return dbRetryIncludingSerializationError(
+        "reenqueueForRecovery",
         () -> QueuesDAO.reenqueueForRecovery(ctx, executorIds, appVersion, recoveryQueueName));
   }
 
@@ -1468,7 +1483,12 @@ public class SystemDatabase implements AutoCloseable {
     if (workflowIds.isEmpty()) {
       return;
     }
-    dbRetry(() -> WorkflowDAO.deadLetterWorkflows(ctx, workflowIds, minRecoveryAttempts));
+    retryWakingWaiters(
+        "deadLetterWorkflows",
+        () -> {
+          WorkflowDAO.deadLetterWorkflows(ctx, workflowIds, minRecoveryAttempts);
+          return null;
+        });
   }
 
   public List<String> getQueuePartitions(String queueName) {
@@ -1735,7 +1755,12 @@ public class SystemDatabase implements AutoCloseable {
   }
 
   public void cancelWorkflows(List<String> workflowIds, boolean cancelChildren) {
-    dbRetry(() -> WorkflowDAO.cancelWorkflows(ctx, workflowIds, cancelChildren));
+    retryWakingWaiters(
+        "cancelWorkflows",
+        () -> {
+          WorkflowDAO.cancelWorkflows(ctx, workflowIds, cancelChildren);
+          return null;
+        });
   }
 
   /**
@@ -1744,12 +1769,17 @@ public class SystemDatabase implements AutoCloseable {
    * stale execution's timer no longer reaches it. Returns whether it cancelled the workflow.
    */
   public boolean cancelOwnedWorkflow(String workflowId, String ownerXid) {
-    return dbRetry(() -> WorkflowDAO.cancelOwnedWorkflow(ctx, workflowId, ownerXid));
+    return retryWakingWaiters(
+        "cancelOwnedWorkflow", () -> WorkflowDAO.cancelOwnedWorkflow(ctx, workflowId, ownerXid));
   }
 
   public void resumeWorkflows(
       List<String> workflowIds, @Nullable String queueName, @Nullable String queuePartitionKey) {
-    dbRetry(() -> WorkflowDAO.resumeWorkflows(ctx, workflowIds, queueName, queuePartitionKey));
+    // One statement, which can deadlock with a completion waking its waiters; replaying it leaves
+    // the rows as a resume a moment later would.
+    dbRetryIncludingSerializationError(
+        "resumeWorkflows",
+        () -> WorkflowDAO.resumeWorkflows(ctx, workflowIds, queueName, queuePartitionKey));
   }
 
   public void updateWorkflowAttributes(String workflowId, Map<String, Object> attributes) {
@@ -1866,11 +1896,14 @@ public class SystemDatabase implements AutoCloseable {
 
   /** See {@link WorkflowDAO#cancelTimedOutWorkflows}. */
   public List<String> cancelTimedOutWorkflows(int limit) {
-    return dbRetry(() -> WorkflowDAO.cancelTimedOutWorkflows(ctx, limit));
+    return retryWakingWaiters(
+        "cancelTimedOutWorkflows", () -> WorkflowDAO.cancelTimedOutWorkflows(ctx, limit));
   }
 
   public void transitionDelayedWorkflows() {
-    dbRetry(() -> WorkflowDAO.transitionDelayedWorkflows(ctx));
+    // One statement guarded on DELAYED, so a replay after a deadlock releases only rows still due.
+    dbRetryIncludingSerializationError(
+        "transitionDelayedWorkflows", () -> WorkflowDAO.transitionDelayedWorkflows(ctx));
   }
 
   public void createSchedule(WorkflowSchedule schedule) {

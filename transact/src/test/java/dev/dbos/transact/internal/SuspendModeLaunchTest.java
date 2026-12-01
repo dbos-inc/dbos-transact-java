@@ -24,6 +24,14 @@ interface SuspendFlagService {
   String sleepWithSuspend();
 
   String sleepWithSuspendInAStep();
+
+  String target();
+
+  String getResultByHandleWithSuspend(String workflowId);
+
+  String getResultByIdWithSuspend(String workflowId);
+
+  String getResultWithSuspendInAStep(String workflowId);
 }
 
 class SuspendFlagServiceImpl implements SuspendFlagService {
@@ -51,6 +59,31 @@ class SuspendFlagServiceImpl implements SuspendFlagService {
   public String sleepWithSuspendInAStep() {
     dbos.runStep(() -> dbos.sleep(Duration.ofSeconds(1), true), "sleep");
     return "slept";
+  }
+
+  @Workflow
+  @Override
+  public String target() {
+    return "x";
+  }
+
+  @Workflow
+  @Override
+  public String getResultByHandleWithSuspend(String workflowId) {
+    return dbos.<String, RuntimeException>retrieveWorkflow(workflowId).getResult(true);
+  }
+
+  @Workflow
+  @Override
+  public String getResultByIdWithSuspend(String workflowId) {
+    return dbos.<String, RuntimeException>getResult(workflowId, true);
+  }
+
+  @Workflow
+  @Override
+  public String getResultWithSuspendInAStep(String workflowId) {
+    return dbos.runStep(
+        () -> dbos.<String, RuntimeException>getResult(workflowId, true), "getResult");
   }
 }
 
@@ -168,6 +201,98 @@ public class SuspendModeLaunchTest {
 
       var inStep = assertThrows(IllegalStateException.class, service::sleepWithSuspendInAStep);
       assertTrue(inStep.getMessage().contains("within a step"), inStep.getMessage());
+    }
+  }
+
+  /**
+   * getResult with suspend is refused in a workflow without suspend mode, through a handle and by
+   * ID, and outside a workflow or in a step whether or not suspend mode is on.
+   */
+  @Test
+  void getResultWithSuspendIsRefusedWithoutSuspendMode() throws Exception {
+    try (var dbos = new DBOS(pgContainer.dbosConfig())) {
+      var service = dbos.registerProxy(SuspendFlagService.class, new SuspendFlagServiceImpl(dbos));
+      dbos.launch();
+
+      var targetId = dbos.startWorkflow(service::target).workflowId();
+      assertEquals("x", dbos.<String, RuntimeException>getResult(targetId));
+
+      for (var call :
+          List.<java.util.function.Supplier<String>>of(
+              () -> service.getResultByHandleWithSuspend(targetId),
+              () -> service.getResultByIdWithSuspend(targetId))) {
+        var thrown = assertThrows(IllegalStateException.class, call::get);
+        assertTrue(thrown.getMessage().contains("getResult with suspend"), thrown.getMessage());
+        assertTrue(thrown.getMessage().contains("requires suspend mode"), thrown.getMessage());
+      }
+
+      var inStep =
+          assertThrows(
+              IllegalStateException.class, () -> service.getResultWithSuspendInAStep(targetId));
+      assertTrue(inStep.getMessage().contains("within a step"), inStep.getMessage());
+
+      for (var call :
+          List.<java.util.function.Supplier<String>>of(
+              () -> dbos.<String, RuntimeException>retrieveWorkflow(targetId).getResult(true),
+              () -> dbos.<String, RuntimeException>getResult(targetId, true))) {
+        var outside = assertThrows(IllegalStateException.class, call::get);
+        assertTrue(
+            outside.getMessage().contains("must be called from within a workflow"),
+            outside.getMessage());
+      }
+    }
+  }
+
+  /** A client's handle has no workflow to suspend, so it refuses suspend and waits without it. */
+  @Test
+  void aClientHandleCannotSuspend() throws Exception {
+    try (var dbos = new DBOS(pgContainer.dbosConfig())) {
+      var service = dbos.registerProxy(SuspendFlagService.class, new SuspendFlagServiceImpl(dbos));
+      dbos.launch();
+      var targetId = dbos.startWorkflow(service::target).workflowId();
+
+      try (var client = pgContainer.dbosClient()) {
+        var handle = client.<String, RuntimeException>retrieveWorkflow(targetId);
+        var thrown = assertThrows(IllegalStateException.class, () -> handle.getResult(true));
+        assertEquals("This workflow handle cannot suspend", thrown.getMessage());
+        assertEquals("x", handle.getResult(false));
+      }
+    }
+  }
+
+  /**
+   * With suspend mode on, getResult with suspend is refused on CockroachDB, and on Postgres reaches
+   * suspend mode, here the test provider's, which suspends nothing.
+   */
+  @Test
+  @ResourceLock("Entitlements log")
+  @ResourceLock(SUSPEND_BACKENDS_CREATED)
+  void getResultWithSuspendIsRefusedOnCockroachDB() throws Exception {
+    try (var conductor = new EntitlementsTest.FakeConductor()) {
+      conductor.entitle("{\"suspendWorkflows\": true}");
+      var config =
+          pgContainer.dbosConfig().withConductorDomain(conductor.url).withSuspendMode(true);
+      try (var dbos = new DBOS(config)) {
+        var service =
+            dbos.registerProxy(SuspendFlagService.class, new SuspendFlagServiceImpl(dbos));
+        dbos.launch();
+        var targetId = dbos.startWorkflow(service::target).workflowId();
+        assertEquals("x", dbos.<String, RuntimeException>getResult(targetId));
+
+        for (var call :
+            List.<java.util.function.Supplier<String>>of(
+                () -> service.getResultByHandleWithSuspend(targetId),
+                () -> service.getResultByIdWithSuspend(targetId))) {
+          if (PgContainer.USE_COCKROACH_DB) {
+            var thrown = assertThrows(IllegalStateException.class, call::get);
+            assertEquals(
+                "getResult with suspend is not supported on CockroachDB", thrown.getMessage());
+          } else {
+            var thrown = assertThrows(UnsupportedOperationException.class, call::get);
+            assertEquals("the test provider suspends nothing", thrown.getMessage());
+          }
+        }
+      }
     }
   }
 }

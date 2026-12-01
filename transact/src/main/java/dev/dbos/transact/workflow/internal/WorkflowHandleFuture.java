@@ -25,7 +25,12 @@ public class WorkflowHandleFuture<T, E extends Exception> implements WorkflowHan
 
   @Override
   public T getResult() throws E {
-    return executor.getResult(workflowId, futureResult);
+    return getResult(false);
+  }
+
+  @Override
+  public T getResult(boolean suspend) throws E {
+    return executor.getResult(workflowId, futureResult, suspend);
   }
 
   @Override
