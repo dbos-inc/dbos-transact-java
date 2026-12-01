@@ -687,7 +687,36 @@ public class DBOS implements AutoCloseable {
    * @throws E if the workflow threw an exception
    */
   public <T, E extends Exception> T getResult(@NonNull String workflowId) throws E {
-    return ensureLaunched("getResult").<T, E>getResult(workflowId, false);
+    return getResult(workflowId, false);
+  }
+
+  /**
+   * Get the result of a workflow, or rethrow the exception thrown by the workflow, optionally
+   * suspending the calling workflow while it waits.
+   *
+   * <p>With {@code suspend} true, a call from a workflow that has to wait suspends that workflow in
+   * the database as SUSPENDED and exits its execution, instead of holding a thread and an executor
+   * slot. The completion of the awaited workflow re-enqueues it, and the replayed call returns the
+   * result. A workflow that is already complete returns at once. The call throws {@link
+   * dev.dbos.transact.exceptions.DBOSWorkflowSuspendedException} when it suspends the workflow,
+   * which workflow code must not catch.
+   *
+   * <p>Suspend mode is a Transact Enterprise feature: turn it on with {@link
+   * dev.dbos.transact.config.DBOSConfig#withSuspendMode}.
+   *
+   * @param <T> Return type of the workflow
+   * @param <E> Checked exception type, if any, thrown by the workflow
+   * @param workflowId ID of the workflow to retrieve
+   * @param suspend whether to suspend the calling workflow instead of waiting in its thread
+   * @return Return value of the workflow
+   * @throws E if the workflow threw an exception
+   * @throws IllegalStateException if {@code suspend} is true and the call is not made from a
+   *     workflow, is made from a step, suspend mode is not on, or the system database is
+   *     CockroachDB
+   */
+  public <T, E extends Exception> T getResult(@NonNull String workflowId, boolean suspend)
+      throws E {
+    return ensureLaunched("getResult").<T, E>getResult(workflowId, false, suspend);
   }
 
   /**

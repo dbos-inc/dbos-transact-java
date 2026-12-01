@@ -83,6 +83,14 @@ public class DBOSClient implements AutoCloseable {
     }
 
     @Override
+    public T getResult(boolean suspend) throws E {
+      if (suspend) {
+        throw new IllegalStateException("A DBOSClient handle cannot suspend");
+      }
+      return getResult();
+    }
+
+    @Override
     public @Nullable WorkflowStatus getStatus() {
       return systemDatabase.getWorkflowStatus(workflowId);
     }

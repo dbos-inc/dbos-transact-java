@@ -1101,8 +1101,40 @@ public class DBOSExecutor implements AutoCloseable {
         ctx.getWorkflowId(), stepFunctionId, timeoutFunctionId, topic, timeout, ctx.getOwnerXid());
   }
 
+  /** The suspend of the calling workflow on {@code workflowId}'s result, or a refusal. */
+  private Runnable resultSuspend(String workflowId) {
+    var ctx = DBOSContextHolder.get();
+    if (!ctx.isInWorkflow()) {
+      throw new IllegalStateException(
+          "getResult with suspend must be called from within a workflow");
+    }
+    if (ctx.isInStep()) {
+      throw new IllegalStateException(
+          "getResult with suspend must not be called from within a step");
+    }
+    var backend = requireResultSuspendBackend(suspendBackend, systemDatabase.isCockroach());
+    var waiterId = ctx.getWorkflowId();
+    var ownerXid = ctx.getOwnerXid();
+    return () -> backend.resultSuspend(waiterId, List.of(workflowId), ownerXid);
+  }
+
+  /** Suspend mode for {@code getResult}, refused on CockroachDB. */
+  static SuspendBackend requireResultSuspendBackend(
+      @Nullable SuspendBackend suspendBackend, boolean isCockroach) {
+    var backend = requireSuspendBackend(suspendBackend, "getResult");
+    if (isCockroach) {
+      throw new IllegalStateException("getResult with suspend is not supported on CockroachDB");
+    }
+    return backend;
+  }
+
   /** Suspend mode, or an error naming the setting that turns it on. */
   private SuspendBackend requireSuspendBackend(String operation) {
+    return requireSuspendBackend(suspendBackend, operation);
+  }
+
+  private static SuspendBackend requireSuspendBackend(
+      @Nullable SuspendBackend suspendBackend, String operation) {
     if (suspendBackend == null) {
       throw new IllegalStateException(
           "%s with suspend requires suspend mode, a Transact Enterprise feature: set suspendMode in"
@@ -1790,14 +1822,37 @@ public class DBOSExecutor implements AutoCloseable {
   }
 
   public <T, E extends Exception> T getResult(String workflowId, boolean failIfMissing) throws E {
+    return getResult(workflowId, failIfMissing, false);
+  }
+
+  public <T, E extends Exception> T getResult(
+      String workflowId, boolean failIfMissing, boolean suspend) throws E {
+    // Refused before the step takes its ID, so a refused call moves no counter.
+    var suspendOnResult = suspend ? resultSuspend(workflowId) : null;
     return this.runDbosFunctionAsStep(
-        () -> awaitWorkflowResult(workflowId, failIfMissing), "DBOS.getResult", workflowId);
+        () -> {
+          if (suspendOnResult != null) {
+            suspendOnResult.run();
+          }
+          return awaitWorkflowResult(workflowId, failIfMissing);
+        },
+        "DBOS.getResult",
+        workflowId);
+  }
+
+  public <T, E extends Exception> T getResult(String workflowId, Future<T> futureResult) throws E {
+    return getResult(workflowId, futureResult, false);
   }
 
   @SuppressWarnings("unchecked")
-  public <T, E extends Exception> T getResult(String workflowId, Future<T> futureResult) throws E {
+  public <T, E extends Exception> T getResult(
+      String workflowId, Future<T> futureResult, boolean suspend) throws E {
+    var suspendOnResult = suspend ? resultSuspend(workflowId) : null;
     return this.runDbosFunctionAsStep(
         () -> {
+          if (suspendOnResult != null) {
+            suspendOnResult.run();
+          }
           try {
             return futureResult.get();
           } catch (DBOSWorkflowExecutionConflictException e) {
