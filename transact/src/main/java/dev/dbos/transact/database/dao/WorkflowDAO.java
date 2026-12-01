@@ -2086,7 +2086,7 @@ public class WorkflowDAO {
               updated_at = %2$s,
               completed_at = %2$s
           WHERE workflow_uuid = ANY(?)
-            AND status NOT IN (?, ?)
+            AND status NOT IN (?, ?, ?)
         """
             .formatted(ctx.schema(), SystemDatabase.NOW_EPOCH_MS);
 
@@ -2102,6 +2102,8 @@ public class WorkflowDAO {
             stmt.setArray(2, array);
             stmt.setString(3, WorkflowState.SUCCESS.name());
             stmt.setString(4, WorkflowState.ERROR.name());
+            // A repeat cancel would restamp completion and wake stale waiters again.
+            stmt.setString(5, WorkflowState.CANCELLED.name());
           });
     } finally {
       for (var array : arrays) {
