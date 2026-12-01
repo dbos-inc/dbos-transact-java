@@ -924,10 +924,10 @@ public class SystemDatabase implements AutoCloseable {
    * The database's clock in epoch milliseconds as the statement evaluates it, for a {@link
    * DatabaseTime} reading. Unlike {@link #NOW_EPOCH_MS}, which is the transaction's start, it
    * includes the time the statement spent before returning, such as a wait on a lock, so a deadline
-   * measured from the reading is not pushed out by that wait. Never inlined as a row's stamp: rows
-   * take {@link #NOW_EPOCH_MS}, so one transaction's stamps agree. A reading's value is recorded
-   * where a step's time is set from it: a durable sleep's wake time, a recv's or getEvent's
-   * deadline, and the stamps of those steps.
+   * measured from the reading is not pushed out by that wait. Inlined as a row's stamp only by the
+   * batch enqueue, for a row with no partition key: other rows take {@link #NOW_EPOCH_MS}, so one
+   * transaction's stamps agree. A reading's value is recorded where a step's time is set from it: a
+   * durable sleep's wake time, a recv's or getEvent's deadline, and the stamps of those steps.
    */
   public static final String CLOCK_TIMESTAMP_EPOCH_MS =
       "(EXTRACT(epoch FROM clock_timestamp()) * 1000.0)::bigint";

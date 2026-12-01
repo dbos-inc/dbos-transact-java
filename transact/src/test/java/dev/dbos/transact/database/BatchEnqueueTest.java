@@ -231,6 +231,25 @@ class BatchEnqueueTest {
   }
 
   @Test
+  void unkeyedRowsTakeTheStatementClockAndTouchNoCursor() throws Exception {
+    var prefix = "none";
+    var before = databaseNowMs();
+    assertEquals(ids(prefix, 0, 3), sysdb.enqueueWorkflows(statuses(prefix, "unp", null, 0, 3)));
+    var after = databaseNowMs();
+
+    var rows = rows(prefix);
+    assertEquals(3, rows.size());
+    for (var row : rows.values()) {
+      assertNull(row.key());
+      assertEquals("ENQUEUED", row.status());
+      assertTrue(before <= row.createdAt() && row.createdAt() <= after, row.toString());
+      assertEquals(row.createdAt(), row.updatedAt());
+      assertEquals(row.createdAt(), row.retention());
+    }
+    assertTrue(sysdb.createdAtCursors().isEmpty());
+  }
+
+  @Test
   void aLeftoverInputRowIsReplacedAndStampedAfresh() throws Exception {
     // A deleted workflow's input, not yet swept.
     execute(

@@ -115,6 +115,9 @@ public class BatchEnqueueDAO {
   private static void insertStatusChunk(
       DbContext ctx, Connection conn, List<Row> chunk, Map<String, Long> inserted)
       throws SQLException {
+    // A keyed row: its reserved value. An unkeyed row: the statement's clock, read once for the
+    // statement.
+    var unkeyed = "(SELECT statement_ms FROM statement_clock)";
     var row =
         "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, %1$s, %1$s, 0, ?, ?, ?, ?, ?::jsonb, ?, ?)";
     var values = new StringJoiner(", ");
@@ -123,6 +126,7 @@ public class BatchEnqueueDAO {
     }
     var sql =
         """
+          WITH statement_clock AS (SELECT %2$s AS statement_ms)
           INSERT INTO "%1$s".workflow_status (
             workflow_uuid, status,
             name, class_name, config_name,
