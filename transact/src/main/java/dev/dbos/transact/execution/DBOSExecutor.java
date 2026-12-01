@@ -86,6 +86,7 @@ import java.util.Collection;
 import java.util.Collections;
 import java.util.IdentityHashMap;
 import java.util.Iterator;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -397,7 +398,7 @@ public class DBOSExecutor implements AutoCloseable {
       if (dbosCloud || config.conductorKey() != null) {
         logger.debug("Skipping executor self recovery: recovery is managed by Conductor");
       } else {
-        recoverPendingWorkflows(List.of(executorId()));
+        recoverPendingWorkflows(List.of(executorId()), appVersion);
       }
 
       queueService = new QueueService(this, systemDatabase);
@@ -1719,6 +1720,16 @@ public class DBOSExecutor implements AutoCloseable {
     return workflowId;
   }
 
+  public List<WorkflowHandle<Object, Exception>> recoverWorkflows(List<String> executorIds) {
+    if (DBOSContextHolder.get().isInWorkflow()) {
+      throw new IllegalStateException(
+          "DBOS.recoverWorkflows cannot be called from within a workflow or step");
+    }
+    return recoverPendingWorkflows(executorIds, null).stream()
+        .map(this::<Object, Exception>retrieveWorkflow)
+        .toList();
+  }
+
   /**
    * The format a schedule's runs are recorded in: the application's own serializer, named
    * explicitly so that no path promotes the workflow's declared one over it. A schedule fires
@@ -1873,27 +1884,29 @@ public class DBOSExecutor implements AutoCloseable {
   // AdminServer / Conductor methods
 
   /**
-   * Returns the given executors' abandoned workflows to their queues, and reports which moved.
+   * Returns the given executors' abandoned workflows to their queues, and reports which moved: on
+   * {@code version} only when one is given, on every application version otherwise.
    *
    * <p>Recovery re-enqueues rather than executing in this process, so every recovered workflow
    * starts through the queue's atomic ENQUEUED -> PENDING claim. That handoff admits exactly one
    * runner, which is what makes a duplicate recovery request cost nothing, and it lets the whole
    * fleet share a backlog instead of leaving it to the one executor that found it.
-   *
-   * <p>Workflow IDs rather than handles, because this process may run none of them.
    */
-  public List<String> recoverPendingWorkflows(List<String> executorIds) {
+  public List<String> recoverPendingWorkflows(List<String> executorIds, @Nullable String version) {
     Objects.requireNonNull(executorIds);
 
-    var recovered =
-        systemDatabase.reenqueueForRecovery(executorIds, appVersion, Constants.DBOS_INTERNAL_QUEUE);
-    if (recovered.isEmpty()) {
-      logger.info("No workflows to recover from application version {}", appVersion);
-    } else {
-      logger.info(
-          "Recovering {} workflow(s) from application version {}", recovered.size(), appVersion);
+    var byExecutor =
+        systemDatabase.reenqueueForRecovery(executorIds, version, Constants.DBOS_INTERNAL_QUEUE);
+    var from = version == null ? "" : " from application version " + version;
+    for (var id : new LinkedHashSet<>(executorIds)) {
+      var workflowIds = byExecutor.getOrDefault(id, List.of());
+      if (workflowIds.isEmpty()) {
+        logger.info("No workflows to recover for executor {}{}", id, from);
+      } else {
+        logger.info("Recovering {} workflows for executor {}{}", workflowIds.size(), id, from);
+      }
     }
-    return recovered;
+    return byExecutor.values().stream().flatMap(List::stream).toList();
   }
 
   public void globalTimeout(Instant endTime) {

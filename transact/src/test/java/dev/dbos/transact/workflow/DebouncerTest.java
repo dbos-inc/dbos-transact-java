@@ -663,7 +663,7 @@ public class DebouncerTest {
 
     flipToPending(orchestratorId);
     var executor = DBOSTestAccess.getDbosExecutor(dbos);
-    var recovered = executor.recoverPendingWorkflows(List.of(executor.executorId()));
+    var recovered = executor.recoverPendingWorkflows(List.of(executor.executorId()), null);
     assertTrue(recovered.contains(orchestratorId), "orchestrator was not recovered");
     assertEquals(userWorkflowId, dbos.retrieveWorkflow(orchestratorId).getResult());
 
@@ -1387,7 +1387,7 @@ public class DebouncerTest {
     // Replay it. The first step returns its recorded ids, so the row is not touched again.
     flipToPending(orchestratorId);
     var executor = DBOSTestAccess.getDbosExecutor(dbos);
-    var recovered = executor.recoverPendingWorkflows(List.of(executor.executorId()));
+    var recovered = executor.recoverPendingWorkflows(List.of(executor.executorId()), null);
     assertTrue(recovered.contains(orchestratorId), "orchestrator was not recovered");
     assertEquals(waiting, dbos.retrieveWorkflow(orchestratorId).getResult());
 
@@ -1441,7 +1441,7 @@ public class DebouncerTest {
   private String replay(String orchestratorId) throws Exception {
     flipToPending(orchestratorId);
     var executor = DBOSTestAccess.getDbosExecutor(dbos);
-    var recovered = executor.recoverPendingWorkflows(List.of(executor.executorId()));
+    var recovered = executor.recoverPendingWorkflows(List.of(executor.executorId()), null);
     assertTrue(recovered.contains(orchestratorId), "orchestrator was not recovered");
     WorkflowHandle<String, RuntimeException> handle = dbos.retrieveWorkflow(orchestratorId);
     return handle.getResult();

@@ -43,7 +43,7 @@ public interface EnterpriseEngine {
   @Nullable Map<String, Object> executorMetadata();
 
   /**
-   * Recovers the pending workflows of the given executors.
+   * Recovers the pending workflows of the given executors, of every application version.
    *
    * @param executorIds the executors whose workflows to recover
    */

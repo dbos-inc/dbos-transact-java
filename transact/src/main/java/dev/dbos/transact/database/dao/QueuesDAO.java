@@ -19,7 +19,9 @@ import java.sql.SQLException;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 
 import org.jspecify.annotations.Nullable;
@@ -812,7 +814,8 @@ public class QueuesDAO {
   }
 
   /**
-   * Returns the given executors' PENDING workflows to their queues, and reports which rows moved.
+   * Returns the given executors' PENDING workflows to their queues, from {@code appVersion} only
+   * when it is not null, and reports which rows moved, by the executor they were taken from.
    *
    * <p>This is the whole of recovery. A workflow whose executor is gone goes back to ENQUEUED -- on
    * the internal queue if it never had one of its own -- and whichever executor next polls that
@@ -824,12 +827,15 @@ public class QueuesDAO {
    * <p>The internal queue has no concurrency limit, here as in every other SDK, so a workflow that
    * was never queued stays unthrottled by choice rather than by oversight.
    */
-  public static List<String> reenqueueForRecovery(
-      DbContext ctx, List<String> executorIds, String appVersion, String recoveryQueueName)
+  public static Map<String, List<String>> reenqueueForRecovery(
+      DbContext ctx,
+      List<String> executorIds,
+      @Nullable String appVersion,
+      String recoveryQueueName)
       throws SQLException {
 
     if (executorIds.isEmpty()) {
-      return List.of();
+      return Map.of();
     }
 
     final String sql =
@@ -844,29 +850,34 @@ public class QueuesDAO {
               queue_name = COALESCE(NULLIF(queue_name, ''), ?)
           WHERE status = ?
             AND executor_id = ANY(?)
-            AND application_version = ?
         """
                 .formatted(ctx.schema(), SystemDatabase.NOW_EPOCH_MS)
+            + (appVersion == null ? "" : " AND application_version = ?")
             + ctx.andAppScope()
-            + " RETURNING workflow_uuid";
+            + " RETURNING workflow_uuid, executor_id";
 
     try (Connection connection = ctx.getConnection();
         PreparedStatement stmt = connection.prepareStatement(sql)) {
       Array executorIdArray = connection.createArrayOf("text", executorIds.toArray());
-      stmt.setString(1, WorkflowState.ENQUEUED.name());
-      stmt.setString(2, recoveryQueueName);
-      stmt.setString(3, WorkflowState.PENDING.name());
-      stmt.setArray(4, executorIdArray);
-      stmt.setString(5, appVersion);
-      ctx.bindAppScope(stmt, 6);
+      int index = 1;
+      stmt.setString(index++, WorkflowState.ENQUEUED.name());
+      stmt.setString(index++, recoveryQueueName);
+      stmt.setString(index++, WorkflowState.PENDING.name());
+      stmt.setArray(index++, executorIdArray);
+      if (appVersion != null) {
+        stmt.setString(index++, appVersion);
+      }
+      ctx.bindAppScope(stmt, index);
 
-      var workflowIds = new ArrayList<String>();
+      var byExecutor = new LinkedHashMap<String, List<String>>();
       try (ResultSet rs = stmt.executeQuery()) {
         while (rs.next()) {
-          workflowIds.add(rs.getString("workflow_uuid"));
+          byExecutor
+              .computeIfAbsent(rs.getString("executor_id"), k -> new ArrayList<>())
+              .add(rs.getString("workflow_uuid"));
         }
       }
-      return workflowIds;
+      return byExecutor;
     }
   }
 

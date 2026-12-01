@@ -62,7 +62,7 @@ public final class DBOSEnterpriseEngine implements EnterpriseEngine {
 
   @Override
   public void recoverPendingWorkflows(List<String> executorIds) {
-    executor.recoverPendingWorkflows(executorIds);
+    executor.recoverPendingWorkflows(executorIds, null);
   }
 
   @Override

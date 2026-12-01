@@ -127,7 +127,8 @@ class PayloadTableReadTest {
 
     var executor = DBOSTestAccess.getDbosExecutor(dbos);
     assertEquals(
-        List.of(workflowId), executor.recoverPendingWorkflows(List.of(executor.executorId())));
+        List.of(workflowId),
+        executor.recoverPendingWorkflows(List.of(executor.executorId()), null));
 
     // Recovery re-enqueues, and the run it starts has only the legacy column to read the input
     // from. The step replays from its checkpoint rather than running again.
