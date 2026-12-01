@@ -14,6 +14,14 @@ public class Constants {
 
   public static final String DBOS_NULL_TOPIC = "__null__topic__";
 
+  /** The suspend_key of a workflow SUSPENDED awaiting the first of several workflows. */
+  public static final String DBOS_WAIT_FIRST_SUSPEND_KEY = "__dbos_wait_first__";
+
+  /** The suspend_key of a workflow SUSPENDED awaiting {@code workflowId}'s result. */
+  public static String resultSuspendKey(String workflowId) {
+    return "__dbos_result__:" + workflowId;
+  }
+
   public static final String DBOS_INTERNAL_QUEUE = "_dbos_internal_queue";
 
   public static final String DEBOUNCER_WORKFLOW_NAME = "debouncerWorkflow";
