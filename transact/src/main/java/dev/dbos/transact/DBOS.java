@@ -1074,8 +1074,14 @@ public class DBOS implements AutoCloseable {
    * Recover the PENDING workflows of the given executors, of every application version, by
    * re-enqueueing them.
    *
+   * <p>Pass only executors known to be dead. A workflow still running on a named executor, this
+   * process's own included, is re-enqueued all the same: another executor can claim it and start a
+   * second run, and the first one runs on until its next checkpoint, so code between checkpoints
+   * can run twice.
+   *
    * @param executorIds IDs of the executors whose workflows to recover; must not be null
-   * @return Handles to the recovered workflows
+   * @return Handles to the recovered workflows. Only an executor on a workflow's own application
+   *     version dequeues it, so a handle's {@code getResult()} waits for one, forever if none runs
    * @throws IllegalStateException if called before DBOS is launched, or from within a workflow or
    *     step
    */
