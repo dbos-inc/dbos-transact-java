@@ -26,7 +26,7 @@ public class MigrationManager {
   private static final Set<Integer> ONLINE_MIGRATIONS =
       Set.of(
           22, 23, 24, 25, 26, 27, 29, 30, 31, 32, 34, 35, 37, 45, 46, 47, 107, 111, 114, 115, 116,
-          117, 118, 119, 120, 122, 124, 125, 127, 128, 129);
+          117, 118, 119, 120, 122, 124, 125, 127, 128, 129, 135);
 
   // From this index on, every SDK defines the same migration at the same index, so a migration
   // added here must be added to all of them.
@@ -613,7 +613,12 @@ public class MigrationManager {
             migration127(isCockroach),
             migration128(isCockroach),
             migration129(isCockroach),
-            migration130(isCockroach)));
+            migration130(isCockroach),
+            MIGRATION_131,
+            migration132(isCockroach),
+            MIGRATION_133,
+            MIGRATION_134,
+            migration135(isCockroach)));
     return migrations.stream().map(m -> m.formatted(schema)).toList();
   }
 
@@ -1901,5 +1906,166 @@ public class MigrationManager {
           """;
     }
     return migration;
+  }
+
+  // Migration 131: objects stored as external objects, so garbage collection can find those whose
+  // owner is gone.
+  static final String MIGRATION_131 =
+      """
+      CREATE TABLE IF NOT EXISTS "%1$s"."external_objects" (
+          "object_key" TEXT NOT NULL,
+          "store_id" TEXT NOT NULL,
+          "workflow_uuid" TEXT NOT NULL,
+          "created_at" BIGINT NOT NULL,
+          PRIMARY KEY ("store_id", "object_key")
+      );
+      CREATE INDEX IF NOT EXISTS "idx_external_objects_store_created_at" ON "%1$s"."external_objects" ("store_id", "created_at");
+      """;
+
+  // Migration 132: queue position is read after any row lock the enqueuing transaction waited on,
+  // so it follows lock order. enqueue_workflow leaves created_at and updated_at to their column
+  // defaults, which now read clock_timestamp() rather than the transaction's start.
+  static String migration132(boolean isCockroach) {
+    var migration =
+        """
+        CREATE OR REPLACE FUNCTION "%1$s".enqueue_workflow(
+            workflow_name TEXT,
+            queue_name TEXT,
+            positional_args JSON[] DEFAULT ARRAY[]::JSON[],
+            named_args JSON DEFAULT '{}'::JSON,
+            class_name TEXT DEFAULT NULL,
+            config_name TEXT DEFAULT NULL,
+            workflow_id TEXT DEFAULT NULL,
+            app_version TEXT DEFAULT NULL,
+            timeout_ms BIGINT DEFAULT NULL,
+            deadline_epoch_ms BIGINT DEFAULT NULL,
+            deduplication_id TEXT DEFAULT NULL,
+            priority INT4 DEFAULT NULL,
+            queue_partition_key TEXT DEFAULT NULL,
+            authenticated_user TEXT DEFAULT NULL,
+            authenticated_roles TEXT DEFAULT NULL,
+            delay_until_epoch_ms BIGINT DEFAULT NULL,
+            application_name TEXT DEFAULT NULL
+        ) RETURNS TEXT AS $$
+        DECLARE
+            v_workflow_id TEXT;
+            v_serialized_inputs TEXT;
+            v_owner_xid TEXT;
+            v_recovery_attempts INT4 := 0;
+            v_priority INT4;
+            v_status TEXT;
+        BEGIN
+
+            -- Validate required parameters
+            IF workflow_name IS NULL OR workflow_name = '' THEN
+                RAISE EXCEPTION 'Workflow name cannot be null or empty';
+            END IF;
+            IF queue_name IS NULL OR queue_name = '' THEN
+                RAISE EXCEPTION 'Queue name cannot be null or empty';
+            END IF;
+            IF named_args IS NOT NULL AND jsonb_typeof(named_args::jsonb) != 'object' THEN
+                RAISE EXCEPTION 'Named args must be a JSON object';
+            END IF;
+            IF workflow_id IS NOT NULL AND workflow_id = '' THEN
+                RAISE EXCEPTION 'Workflow ID cannot be an empty string if provided.';
+            END IF;
+            IF delay_until_epoch_ms IS NOT NULL AND delay_until_epoch_ms < 0 THEN
+                RAISE EXCEPTION 'delay_until_epoch_ms must be >= 0';
+            END IF;
+
+            v_workflow_id := COALESCE(workflow_id, gen_random_uuid()::TEXT);
+            v_owner_xid := gen_random_uuid()::TEXT;
+            v_priority := COALESCE(priority, 0);
+            v_serialized_inputs := json_build_object(
+                'positionalArgs', positional_args,
+                'namedArgs', named_args
+            )::TEXT;
+            v_status := CASE WHEN delay_until_epoch_ms IS NULL THEN 'ENQUEUED' ELSE 'DELAYED' END;
+
+            INSERT INTO "%1$s".workflow_status (
+                workflow_uuid, status,
+                name, class_name, config_name,
+                queue_name, deduplication_id, priority, queue_partition_key,
+                application_version,
+                recovery_attempts,
+                workflow_timeout_ms, workflow_deadline_epoch_ms,
+                parent_workflow_id, owner_xid, serialization,
+                authenticated_user, authenticated_roles,
+                delay_until_epoch_ms, application_name
+            ) VALUES (
+                v_workflow_id, v_status,
+                workflow_name, class_name, config_name,
+                queue_name, deduplication_id, v_priority, queue_partition_key,
+                app_version,
+                v_recovery_attempts,
+                timeout_ms, deadline_epoch_ms,
+                NULL, v_owner_xid, 'portable_json',
+                authenticated_user, authenticated_roles,
+                delay_until_epoch_ms, application_name
+            )
+            ON CONFLICT (workflow_uuid)
+            DO UPDATE SET
+                updated_at = EXCLUDED.updated_at;
+
+            INSERT INTO "%1$s".workflow_input (
+                workflow_uuid, inputs
+            ) VALUES (
+                v_workflow_id, v_serialized_inputs
+            )
+            ON CONFLICT (workflow_uuid) DO NOTHING;
+
+            RETURN v_workflow_id;
+
+        EXCEPTION
+            WHEN unique_violation THEN
+                RAISE EXCEPTION 'DBOS queue duplicated'
+                    USING DETAIL = format('Workflow %%s with queue %%s and deduplication ID %%s already exists', v_workflow_id, queue_name, deduplication_id),
+                        ERRCODE = 'unique_violation';
+        END;
+        $$ LANGUAGE plpgsql;
+        """;
+    if (!isCockroach) {
+      migration +=
+          """
+
+          ALTER FUNCTION "%1$s".enqueue_workflow(
+              TEXT, TEXT, JSON[], JSON, TEXT, TEXT, TEXT, TEXT, BIGINT, BIGINT, TEXT, INT4, TEXT, TEXT, TEXT, BIGINT, TEXT
+          ) SET search_path = pg_catalog, pg_temp;
+          """;
+    }
+    migration +=
+        """
+
+        ALTER TABLE "%1$s"."workflow_status"
+            ALTER COLUMN "created_at" SET DEFAULT (EXTRACT(EPOCH FROM clock_timestamp()) * 1000.0)::bigint,
+            ALTER COLUMN "updated_at" SET DEFAULT (EXTRACT(EPOCH FROM clock_timestamp()) * 1000.0)::bigint;
+        """;
+    return migration;
+  }
+
+  // Migration 133: statement time, as inputs follow their status row: never stamped before its
+  // created_at.
+  static final String MIGRATION_133 =
+      """
+      ALTER TABLE "%1$s"."workflow_input"
+          ALTER COLUMN "retention_timestamp" SET DEFAULT (EXTRACT(EPOCH FROM clock_timestamp()) * 1000.0)::bigint;
+      """;
+
+  // Migration 134: set with completed_at while workflow archiving is configured; cleared once
+  // archived.
+  static final String MIGRATION_134 =
+      """
+      ALTER TABLE "%1$s"."workflow_status"
+          ADD COLUMN IF NOT EXISTS "archive_pending" BOOLEAN DEFAULT NULL;
+      """;
+
+  // Migration 135: empty unless archiving is configured; each application's archiver scans its own
+  // rows in completion order.
+  static String migration135(boolean isCockroach) {
+    return "CREATE INDEX "
+        + concurrently(isCockroach)
+        + " IF NOT EXISTS \"idx_workflow_status_archive_pending\""
+        + " ON \"%1$s\".\"workflow_status\" (\"application_name\", \"completed_at\", \"workflow_uuid\")"
+        + " WHERE \"archive_pending\" IS TRUE";
   }
 }

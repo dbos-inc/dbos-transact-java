@@ -16,6 +16,7 @@ import dev.dbos.transact.utils.PgContainer;
 import dev.dbos.transact.workflow.QueueOptions;
 import dev.dbos.transact.workflow.WorkflowState;
 
+import java.sql.Connection;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Types;
@@ -198,6 +199,120 @@ public class PgSqlClientTest {
     var expected = "Destination workflow %s does not exist".formatted(invalidWorkflowId);
     assertTrue(ex.getMessage().startsWith("ERROR: DBOS non-existent workflow"));
     assertTrue(ex.getMessage().contains(expected));
+  }
+
+  /** A transaction that starts first but enqueues after another commits sorts behind it. */
+  @Test
+  public void enqueueCreatedAtFollowsCommitOrder() throws Exception {
+    var earlyId = UUID.randomUUID().toString();
+    var lateId = UUID.randomUUID().toString();
+    long lateCreatedAt;
+    try (var early = dataSource.getConnection()) {
+      early.setAutoCommit(false);
+      var earlyStart = queryLong(early, "SELECT (EXTRACT(epoch FROM now()) * 1000)::bigint");
+      waitPastDatabaseClock(earlyStart);
+      try (var other = dataSource.getConnection()) {
+        enqueueUnserved(other, lateId);
+      }
+      lateCreatedAt = workflowTimestamps(lateId)[0];
+      waitPastDatabaseClock(lateCreatedAt);
+      enqueueUnserved(early, earlyId);
+      early.commit();
+    }
+
+    var early = workflowTimestamps(earlyId);
+    assertTrue(
+        early[0] > lateCreatedAt,
+        "created_at %d should follow the earlier commit's %d".formatted(early[0], lateCreatedAt));
+    // Each column reads clock_timestamp() separately, so they can round to adjacent ms.
+    var gap = early[1] - early[0];
+    assertTrue(0 <= gap && gap <= 1, "updated_at - created_at = " + gap);
+  }
+
+  /**
+   * Inputs take statement time like their status row, so retention never sees inputs older than the
+   * workflow that owns them.
+   */
+  @Test
+  public void enqueueStampsInputsNoEarlierThanTheirWorkflow() throws Exception {
+    var workflowId = UUID.randomUUID().toString();
+    long start;
+    try (var conn = dataSource.getConnection()) {
+      conn.setAutoCommit(false);
+      start = queryLong(conn, "SELECT (EXTRACT(epoch FROM now()) * 1000)::bigint");
+      var deadline = System.nanoTime() + Duration.ofSeconds(5).toNanos();
+      while (queryLong(conn, CLOCK_SQL) <= start) {
+        assertTrue(System.nanoTime() < deadline, "the database clock did not advance");
+        Thread.sleep(10);
+      }
+      enqueueUnserved(conn, workflowId);
+      conn.commit();
+    }
+
+    var createdAt = workflowTimestamps(workflowId)[0];
+    assertTrue(createdAt > start, "created_at %d should follow %d".formatted(createdAt, start));
+    long inputsAt;
+    try (var conn = dataSource.getConnection();
+        var ps =
+            conn.prepareStatement(
+                "SELECT retention_timestamp FROM dbos.workflow_input WHERE workflow_uuid = ?")) {
+      ps.setString(1, workflowId);
+      try (var rs = ps.executeQuery()) {
+        assertTrue(rs.next());
+        inputsAt = rs.getLong(1);
+      }
+    }
+    assertTrue(
+        inputsAt >= createdAt,
+        "retention_timestamp %d should not precede created_at %d".formatted(inputsAt, createdAt));
+  }
+
+  private static final String CLOCK_SQL =
+      "SELECT (EXTRACT(epoch FROM clock_timestamp()) * 1000)::bigint";
+
+  private static long queryLong(Connection conn, String sql) throws SQLException {
+    try (var stmt = conn.createStatement();
+        var rs = stmt.executeQuery(sql)) {
+      assertTrue(rs.next());
+      return rs.getLong(1);
+    }
+  }
+
+  private void waitPastDatabaseClock(long ms) throws Exception {
+    var deadline = System.nanoTime() + Duration.ofSeconds(5).toNanos();
+    try (var conn = dataSource.getConnection()) {
+      while (queryLong(conn, CLOCK_SQL) <= ms) {
+        assertTrue(System.nanoTime() < deadline, "the database clock did not pass " + ms);
+        Thread.sleep(10);
+      }
+    }
+  }
+
+  // Enqueued on a queue no executor serves, so the row stays as the function wrote it.
+  private static void enqueueUnserved(Connection conn, String workflowId) throws SQLException {
+    // Positional, as CockroachDB takes no named arguments: workflow_name, queue_name,
+    // positional_args, named_args, class_name, config_name, workflow_id.
+    var sql = "SELECT dbos.enqueue_workflow(?, ?, ARRAY[]::JSON[], '{}'::JSON, NULL, NULL, ?)";
+    try (var ps = conn.prepareStatement(sql)) {
+      ps.setString(1, "enqueueTest");
+      ps.setString(2, "unserved_queue");
+      ps.setString(3, workflowId);
+      ps.execute();
+    }
+  }
+
+  // {created_at, updated_at}
+  private long[] workflowTimestamps(String workflowId) throws SQLException {
+    try (var conn = dataSource.getConnection();
+        var ps =
+            conn.prepareStatement(
+                "SELECT created_at, updated_at FROM dbos.workflow_status WHERE workflow_uuid = ?")) {
+      ps.setString(1, workflowId);
+      try (var rs = ps.executeQuery()) {
+        assertTrue(rs.next(), "workflow %s should exist".formatted(workflowId));
+        return new long[] {rs.getLong(1), rs.getLong(2)};
+      }
+    }
   }
 
   String enqueueWorkflow(

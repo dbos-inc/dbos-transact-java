@@ -895,8 +895,10 @@ public class SystemDatabase implements AutoCloseable {
    * deadlines.
    *
    * <p>now() is the transaction's start time on Postgres and CockroachDB alike, so every statement
-   * in one transaction reads the same value. It matches the column defaults, which is what keeps a
-   * payload row's retention_timestamp from landing before its status row's created_at.
+   * in one transaction reads the same value. The created_at, updated_at and workflow_input
+   * retention_timestamp column defaults read clock_timestamp() instead (migrations 132 and 133),
+   * which is never earlier, so a status row stamped with this keeps its input's retention_timestamp
+   * from landing before its created_at.
    */
   public static final String NOW_EPOCH_MS = "(EXTRACT(epoch FROM now()) * 1000.0)::bigint";
 

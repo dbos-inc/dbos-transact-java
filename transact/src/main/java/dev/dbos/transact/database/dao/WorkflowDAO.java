@@ -476,10 +476,10 @@ public class WorkflowDAO {
       // workflow's input, and then lose it to the payload sweep. A retried commit that did land
       // the first time rewrites the same input, stamped later than the created_at it kept.
       //
-      // retention_timestamp takes the column default, the same now() as the status row's
-      // created_at: both statements share a transaction. The payload sweep treats a payload below
-      // the cutoff as an orphan unless its status row was also created before it, which holds only
-      // if the input is never stamped earlier than created_at.
+      // retention_timestamp takes the column default, the statement's clock_timestamp(), which is
+      // never earlier than the status row's created_at, the transaction's now(). The payload sweep
+      // treats a payload below the cutoff as an orphan unless its status row was also created
+      // before it, which holds only if the input is never stamped earlier than created_at.
       var inputSQL =
           """
             INSERT INTO "%s".workflow_input (workflow_uuid, inputs)
@@ -2588,7 +2588,9 @@ public class WorkflowDAO {
 
     // The fork's input is a copy of the original's. The status insert above just claimed each new
     // ID, so an input already filed under one is a leftover retention has not yet swept, and is
-    // replaced. retention_timestamp defaults to now, the same reading as the fork's created_at.
+    // replaced. retention_timestamp defaults to this statement's clock, read after the status
+    // insert
+    // above read the fork's created_at from its own.
     StringBuilder inputSQL =
         new StringBuilder(
             """
@@ -2641,21 +2643,23 @@ public class WorkflowDAO {
     String mappingCTE =
         "WITH mapping(orig_id, fork_id, start_step, app_name) AS (VALUES " + valueRows + ")\n";
 
+    // Copied steps are stamped at statement time, as the fork's created_at is: never before it,
+    // which retention's payload sweep relies on.
     String ooSql =
         mappingCTE
             + """
               INSERT INTO "%1$s".operation_outputs
                 (workflow_uuid, function_id, output, error, function_name,
                  child_workflow_id, started_at_epoch_ms, completed_at_epoch_ms, serialization,
-                 application_name)
+                 application_name, retention_timestamp)
               SELECT m.fork_id, oo.function_id, oo.output, oo.error, oo.function_name,
                      oo.child_workflow_id, oo.started_at_epoch_ms, oo.completed_at_epoch_ms,
-                     oo.serialization, m.app_name
+                     oo.serialization, m.app_name, %2$s
               FROM mapping m
               JOIN "%1$s".operation_outputs oo
                 ON oo.workflow_uuid = m.orig_id AND oo.function_id < m.start_step
             """
-                .formatted(schema);
+                .formatted(schema, SystemDatabase.CLOCK_TIMESTAMP_EPOCH_MS);
 
     String wehSql =
         mappingCTE

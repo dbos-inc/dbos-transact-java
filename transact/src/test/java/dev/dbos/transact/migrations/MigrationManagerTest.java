@@ -45,6 +45,7 @@ class MigrationManagerTest {
   static final String[] EXPECTED_TABLES = {
     "application_versions",
     "event_dispatch_kv",
+    "external_objects",
     "notifications",
     "operation_outputs",
     "streams",
@@ -596,7 +597,7 @@ class MigrationManagerTest {
 
     var schema = Constants.DB_SCHEMA;
     var latest = MigrationManager.getMigrations(schema, true, PgContainer.USE_COCKROACH_DB).size();
-    assertEquals(130, latest, "The shared history currently ends at migration 130");
+    assertEquals(135, latest, "The shared history currently ends at migration 135");
 
     // A database last migrated by a build that predates the shared base: the runner must walk the
     // padding between this language's own history and SHARED_MIGRATION_BASE without stalling.
@@ -637,6 +638,7 @@ class MigrationManagerTest {
 
       assertColumnExists(conn, "notifications", "consumed_by_function_id");
       assertSuspendModeSchema(conn);
+      assertMigrations131To135Schema(conn);
 
       for (var index : REBUILT_INDEXES) {
         assertIndexExists(conn, index[1]);
@@ -868,7 +870,7 @@ class MigrationManagerTest {
     MigrationManager.runMigrations(dbosConfig);
 
     try (var conn = dataSource.getConnection()) {
-      assertEquals(130, migrations.size());
+      assertEquals(135, migrations.size());
       assertEquals(migrations.size(), getVersion(conn));
       assertSuspendModeSchema(conn);
     }
@@ -968,6 +970,184 @@ class MigrationManagerTest {
       try (var rs = ps.executeQuery()) {
         assertTrue(rs.next());
         return rs.getLong(1);
+      }
+    }
+  }
+
+  /**
+   * Migrations 131 to 135 take a database at 130 to the schema the other SDKs migrate it to: the
+   * external objects table, the clock_timestamp() defaults enqueue_workflow relies on, and the
+   * archive_pending column with its partial index.
+   */
+  @Test
+  void testMigrations131To135_ExternalObjectsClockDefaultsAndArchivePending() throws Exception {
+    var schema = Constants.DB_SCHEMA;
+    var dbosConfig = pgContainer.dbosConfig();
+    var useListenNotify = !PgContainer.USE_COCKROACH_DB;
+    var migrations =
+        MigrationManager.getMigrations(schema, useListenNotify, PgContainer.USE_COCKROACH_DB);
+
+    // A database last migrated by an SDK that stopped at 130.
+    MigrationManager.createDatabaseIfNotExists(
+        pgContainer.jdbcUrl(), pgContainer.username(), pgContainer.password());
+    try (var conn = dataSource.getConnection()) {
+      MigrationManager.ensureDbosSchema(conn, schema);
+      MigrationManager.ensureMigrationTable(conn, schema);
+      MigrationManager.runDbosMigrations(conn, schema, migrations.subList(0, 130));
+      assertEquals(130, getVersion(conn));
+      try (var rs = conn.getMetaData().getTables(null, schema, "external_objects", null)) {
+        assertFalse(rs.next(), "external_objects should not exist before migration 131");
+      }
+      assertColumnAbsent(conn, "workflow_status", "archive_pending");
+      assertIndexAbsent(conn, "idx_workflow_status_archive_pending");
+      assertFalse(columnDefault(conn, "workflow_status", "created_at").contains("clock_timestamp"));
+    }
+
+    MigrationManager.runMigrations(dbosConfig);
+
+    try (var conn = dataSource.getConnection()) {
+      assertEquals(135, migrations.size());
+      assertEquals(migrations.size(), getVersion(conn));
+      assertMigrations131To135Schema(conn);
+    }
+
+    // Re-execute the DDL as well as the runner's normal already-current path.
+    try (var conn = dataSource.getConnection();
+        var stmt = conn.createStatement()) {
+      for (var migration : migrations.subList(130, 135)) {
+        stmt.execute(migration);
+      }
+      assertMigrations131To135Schema(conn);
+    }
+    assertDoesNotThrow(() -> MigrationManager.runMigrations(dbosConfig));
+  }
+
+  /** What migrations 131 to 135 leave behind. */
+  static void assertMigrations131To135Schema(Connection conn) throws Exception {
+    assertTableExists(conn.getMetaData(), "external_objects");
+    for (var column : List.of("object_key", "store_id", "workflow_uuid", "created_at")) {
+      assertColumnExists(conn, "external_objects", column);
+    }
+    assertEquals(List.of("store_id", "object_key"), primaryKey(conn, "external_objects"));
+    assertIndexExists(conn, "idx_external_objects_store_created_at");
+    for (var column :
+        new String[][] {
+          {"workflow_status", "created_at"},
+          {"workflow_status", "updated_at"},
+          {"workflow_input", "retention_timestamp"}
+        }) {
+      var defaultExpr = columnDefault(conn, column[0], column[1]);
+      assertTrue(
+          defaultExpr.contains("clock_timestamp"),
+          "%s.%s should default to clock_timestamp(), got %s"
+              .formatted(column[0], column[1], defaultExpr));
+    }
+    // 132's enqueue_workflow leaves created_at and updated_at to their defaults.
+    var enqueue = functionSource(conn, "enqueue_workflow");
+    assertFalse(enqueue.contains("v_now"), enqueue);
+    if (!PgContainer.USE_COCKROACH_DB) {
+      assertEquals(
+          List.of("search_path=pg_catalog, pg_temp"),
+          functionConfig(conn, "enqueue_workflow"),
+          "enqueue_workflow keeps its search_path");
+    }
+    assertEquals("boolean", columnType(conn, "workflow_status", "archive_pending"));
+    assertIndexExists(conn, "idx_workflow_status_archive_pending");
+    var indexdef = indexDefinition(conn, "idx_workflow_status_archive_pending");
+    if (PgContainer.USE_COCKROACH_DB) {
+      assertTrue(
+          indexdef.contains("(application_name ASC, completed_at ASC, workflow_uuid ASC)"),
+          indexdef);
+      assertTrue(indexdef.contains("WHERE (archive_pending IS true)"), indexdef);
+    } else {
+      assertTrue(indexdef.contains("(application_name, completed_at, workflow_uuid)"), indexdef);
+      assertTrue(indexdef.contains("WHERE (archive_pending IS TRUE)"), indexdef);
+    }
+  }
+
+  private static List<String> primaryKey(Connection conn, String table) throws Exception {
+    var columns = new ArrayList<String>();
+    try (var rs = conn.getMetaData().getPrimaryKeys(null, Constants.DB_SCHEMA, table)) {
+      var bySeq = new java.util.TreeMap<Integer, String>();
+      while (rs.next()) {
+        bySeq.put(rs.getInt("KEY_SEQ"), rs.getString("COLUMN_NAME"));
+      }
+      columns.addAll(bySeq.values());
+    }
+    return columns;
+  }
+
+  private static String columnType(Connection conn, String table, String column) throws Exception {
+    var sql =
+        "SELECT data_type FROM information_schema.columns"
+            + " WHERE table_schema = ? AND table_name = ? AND column_name = ?";
+    try (var ps = conn.prepareStatement(sql)) {
+      ps.setString(1, Constants.DB_SCHEMA);
+      ps.setString(2, table);
+      ps.setString(3, column);
+      try (var rs = ps.executeQuery()) {
+        assertTrue(rs.next(), "Column %s.%s should exist".formatted(table, column));
+        return rs.getString(1);
+      }
+    }
+  }
+
+  private static String indexDefinition(Connection conn, String index) throws Exception {
+    var sql = "SELECT indexdef FROM pg_indexes WHERE schemaname = ? AND indexname = ?";
+    try (var ps = conn.prepareStatement(sql)) {
+      ps.setString(1, Constants.DB_SCHEMA);
+      ps.setString(2, index);
+      try (var rs = ps.executeQuery()) {
+        assertTrue(rs.next(), "Index %s should exist".formatted(index));
+        return rs.getString(1);
+      }
+    }
+  }
+
+  private static String functionSource(Connection conn, String function) throws Exception {
+    var sql =
+        "SELECT p.prosrc FROM pg_proc p JOIN pg_namespace n ON p.pronamespace = n.oid"
+            + " WHERE n.nspname = ? AND p.proname = ?";
+    try (var ps = conn.prepareStatement(sql)) {
+      ps.setString(1, Constants.DB_SCHEMA);
+      ps.setString(2, function);
+      try (var rs = ps.executeQuery()) {
+        assertTrue(rs.next(), "%s should exist".formatted(function));
+        var source = rs.getString(1);
+        assertFalse(rs.next(), "%s should have one overload".formatted(function));
+        return source;
+      }
+    }
+  }
+
+  private static List<String> functionConfig(Connection conn, String function) throws Exception {
+    var sql =
+        "SELECT p.proconfig FROM pg_proc p JOIN pg_namespace n ON p.pronamespace = n.oid"
+            + " WHERE n.nspname = ? AND p.proname = ?";
+    try (var ps = conn.prepareStatement(sql)) {
+      ps.setString(1, Constants.DB_SCHEMA);
+      ps.setString(2, function);
+      try (var rs = ps.executeQuery()) {
+        assertTrue(rs.next(), "%s should exist".formatted(function));
+        var config = rs.getArray(1);
+        return config == null ? List.of() : List.of((String[]) config.getArray());
+      }
+    }
+  }
+
+  private static String columnDefault(Connection conn, String table, String column)
+      throws Exception {
+    var sql =
+        "SELECT column_default FROM information_schema.columns"
+            + " WHERE table_schema = ? AND table_name = ? AND column_name = ?";
+    try (var ps = conn.prepareStatement(sql)) {
+      ps.setString(1, Constants.DB_SCHEMA);
+      ps.setString(2, table);
+      ps.setString(3, column);
+      try (var rs = ps.executeQuery()) {
+        assertTrue(rs.next(), "Column %s.%s should exist".formatted(table, column));
+        var value = rs.getString(1);
+        return value == null ? "" : value;
       }
     }
   }

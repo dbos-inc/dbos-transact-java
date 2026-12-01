@@ -534,11 +534,11 @@ public class WorkflowMgmtTest {
             rs.getString("output").contains("Hello, Ada!"), "workflow_output holds the output");
         assertNull(rs.getString("error"), "a successful workflow records no error");
         // The payload sweep keeps an input only while it is stamped no earlier than its status
-        // row's created_at, so the two are written from the same clock reading.
-        assertEquals(
-            rs.getLong("created_at"),
-            rs.getLong("input_retention"),
-            "the input's retention starts at the workflow's created_at");
+        // row's created_at. The input takes its statement's clock (migration 133), the status row
+        // its transaction's start, so the input is stamped at or after it.
+        assertTrue(
+            rs.getLong("input_retention") >= rs.getLong("created_at"),
+            "the input's retention starts no earlier than the workflow's created_at");
         // Likewise the output against completed_at: both come from the database's now() in the
         // transaction that records the outcome.
         assertEquals(
