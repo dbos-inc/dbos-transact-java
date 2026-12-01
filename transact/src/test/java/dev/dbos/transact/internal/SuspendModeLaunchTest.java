@@ -254,7 +254,7 @@ public class SuspendModeLaunchTest {
       try (var client = pgContainer.dbosClient()) {
         var handle = client.<String, RuntimeException>retrieveWorkflow(targetId);
         var thrown = assertThrows(IllegalStateException.class, () -> handle.getResult(true));
-        assertEquals("A DBOSClient handle cannot suspend", thrown.getMessage());
+        assertEquals("This workflow handle cannot suspend", thrown.getMessage());
         assertEquals("x", handle.getResult(false));
       }
     }
