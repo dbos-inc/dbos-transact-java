@@ -597,7 +597,7 @@ class MigrationManagerTest {
 
     var schema = Constants.DB_SCHEMA;
     var latest = MigrationManager.getMigrations(schema, true, PgContainer.USE_COCKROACH_DB).size();
-    assertEquals(135, latest, "The shared history currently ends at migration 135");
+    assertEquals(136, latest, "The shared history currently ends at migration 136");
 
     // A database last migrated by a build that predates the shared base: the runner must walk the
     // padding between this language's own history and SHARED_MIGRATION_BASE without stalling.
@@ -639,6 +639,7 @@ class MigrationManagerTest {
       assertColumnExists(conn, "notifications", "consumed_by_function_id");
       assertSuspendModeSchema(conn);
       assertMigrations131To135Schema(conn);
+      assertColumnExists(conn, "workflow_status", "result_waiter_ids");
 
       for (var index : REBUILT_INDEXES) {
         assertIndexExists(conn, index[1]);
@@ -870,7 +871,7 @@ class MigrationManagerTest {
     MigrationManager.runMigrations(dbosConfig);
 
     try (var conn = dataSource.getConnection()) {
-      assertEquals(135, migrations.size());
+      assertEquals(136, migrations.size());
       assertEquals(migrations.size(), getVersion(conn));
       assertSuspendModeSchema(conn);
     }
@@ -1006,7 +1007,7 @@ class MigrationManagerTest {
     MigrationManager.runMigrations(dbosConfig);
 
     try (var conn = dataSource.getConnection()) {
-      assertEquals(135, migrations.size());
+      assertEquals(136, migrations.size());
       assertEquals(migrations.size(), getVersion(conn));
       assertMigrations131To135Schema(conn);
     }
@@ -1018,6 +1019,48 @@ class MigrationManagerTest {
         stmt.execute(migration);
       }
       assertMigrations131To135Schema(conn);
+    }
+    assertDoesNotThrow(() -> MigrationManager.runMigrations(dbosConfig));
+  }
+
+  /** Migration 136 adds the list of workflows SUSPENDED awaiting a workflow's result. */
+  @Test
+  void testMigration136_AddsResultWaiterIds() throws Exception {
+    var schema = Constants.DB_SCHEMA;
+    var dbosConfig = pgContainer.dbosConfig();
+    var useListenNotify = !PgContainer.USE_COCKROACH_DB;
+    var migrations =
+        MigrationManager.getMigrations(schema, useListenNotify, PgContainer.USE_COCKROACH_DB);
+
+    // A database last migrated by an SDK that stopped at 135.
+    MigrationManager.createDatabaseIfNotExists(
+        pgContainer.jdbcUrl(), pgContainer.username(), pgContainer.password());
+    try (var conn = dataSource.getConnection()) {
+      MigrationManager.ensureDbosSchema(conn, schema);
+      MigrationManager.ensureMigrationTable(conn, schema);
+      MigrationManager.runDbosMigrations(conn, schema, migrations.subList(0, 135));
+      assertEquals(135, getVersion(conn));
+      assertColumnAbsent(conn, "workflow_status", "result_waiter_ids");
+    }
+
+    MigrationManager.runMigrations(dbosConfig);
+
+    try (var conn = dataSource.getConnection();
+        var stmt = conn.createStatement()) {
+      assertEquals(migrations.size(), getVersion(conn));
+      assertColumnExists(conn, "workflow_status", "result_waiter_ids");
+      try (var rs =
+          stmt.executeQuery(
+              "SELECT data_type, column_default FROM information_schema.columns"
+                  + " WHERE table_schema = '%s' AND table_name = 'workflow_status'"
+                      .formatted(schema)
+                  + " AND column_name = 'result_waiter_ids'")) {
+        assertTrue(rs.next());
+        assertEquals("ARRAY", rs.getString(1));
+        assertEquals(null, rs.getString(2));
+      }
+      // Re-execute the DDL as well as the runner's normal already-current path.
+      stmt.execute(migrations.get(135));
     }
     assertDoesNotThrow(() -> MigrationManager.runMigrations(dbosConfig));
   }

@@ -618,7 +618,8 @@ public class MigrationManager {
             migration132(isCockroach),
             MIGRATION_133,
             MIGRATION_134,
-            migration135(isCockroach)));
+            migration135(isCockroach),
+            MIGRATION_136));
     return migrations.stream().map(m -> m.formatted(schema)).toList();
   }
 
@@ -2068,4 +2069,11 @@ public class MigrationManager {
         + " ON \"%1$s\".\"workflow_status\" (\"application_name\", \"completed_at\", \"workflow_uuid\")"
         + " WHERE \"archive_pending\" IS TRUE";
   }
+
+  // Migration 136: the workflows SUSPENDED awaiting this one's result; woken when it completes.
+  static final String MIGRATION_136 =
+      """
+      ALTER TABLE "%1$s"."workflow_status"
+          ADD COLUMN IF NOT EXISTS "result_waiter_ids" TEXT[] DEFAULT NULL;
+      """;
 }
