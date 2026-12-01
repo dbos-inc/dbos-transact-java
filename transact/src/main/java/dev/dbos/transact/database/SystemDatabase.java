@@ -1464,7 +1464,10 @@ public class SystemDatabase implements AutoCloseable {
    */
   public Map<String, List<String>> reenqueueForRecovery(
       List<String> executorIds, @Nullable String appVersion, String recoveryQueueName) {
-    return dbRetry(
+    // One statement guarded on PENDING, so a replay after a deadlock moves only what is still
+    // there to move.
+    return dbRetryIncludingSerializationError(
+        "reenqueueForRecovery",
         () -> QueuesDAO.reenqueueForRecovery(ctx, executorIds, appVersion, recoveryQueueName));
   }
 
@@ -1772,7 +1775,11 @@ public class SystemDatabase implements AutoCloseable {
 
   public void resumeWorkflows(
       List<String> workflowIds, @Nullable String queueName, @Nullable String queuePartitionKey) {
-    dbRetry(() -> WorkflowDAO.resumeWorkflows(ctx, workflowIds, queueName, queuePartitionKey));
+    // One statement, which can deadlock with a completion waking its waiters; replaying it leaves
+    // the rows as a resume a moment later would.
+    dbRetryIncludingSerializationError(
+        "resumeWorkflows",
+        () -> WorkflowDAO.resumeWorkflows(ctx, workflowIds, queueName, queuePartitionKey));
   }
 
   public void updateWorkflowAttributes(String workflowId, Map<String, Object> attributes) {
@@ -1894,7 +1901,9 @@ public class SystemDatabase implements AutoCloseable {
   }
 
   public void transitionDelayedWorkflows() {
-    dbRetry(() -> WorkflowDAO.transitionDelayedWorkflows(ctx));
+    // One statement guarded on DELAYED, so a replay after a deadlock releases only rows still due.
+    dbRetryIncludingSerializationError(
+        "transitionDelayedWorkflows", () -> WorkflowDAO.transitionDelayedWorkflows(ctx));
   }
 
   public void createSchedule(WorkflowSchedule schedule) {
