@@ -781,6 +781,18 @@ public class SystemDatabase implements AutoCloseable {
   }
 
   /**
+   * For a completion that also wakes its result waiters, except on CockroachDB: it locks the
+   * waiters' rows after its own, so it can deadlock with a multi-row write taking them the other
+   * way. Safe to replay: the completion is guarded on the rows' status, and the wake only makes due
+   * workflows still suspended on it.
+   */
+  private <T> T retryWakingWaiters(String operation, SqlSupplier<T> supplier) {
+    return ctx.isCockroach()
+        ? dbRetry(supplier)
+        : dbRetryIncludingSerializationError(operation, supplier);
+  }
+
+  /**
    * As {@link #dbRetryIncludingSerializationError(String, SqlSupplier)}, for work returning
    * nothing.
    */
@@ -1468,7 +1480,12 @@ public class SystemDatabase implements AutoCloseable {
     if (workflowIds.isEmpty()) {
       return;
     }
-    dbRetry(() -> WorkflowDAO.deadLetterWorkflows(ctx, workflowIds, minRecoveryAttempts));
+    retryWakingWaiters(
+        "deadLetterWorkflows",
+        () -> {
+          WorkflowDAO.deadLetterWorkflows(ctx, workflowIds, minRecoveryAttempts);
+          return null;
+        });
   }
 
   public List<String> getQueuePartitions(String queueName) {
@@ -1735,7 +1752,12 @@ public class SystemDatabase implements AutoCloseable {
   }
 
   public void cancelWorkflows(List<String> workflowIds, boolean cancelChildren) {
-    dbRetry(() -> WorkflowDAO.cancelWorkflows(ctx, workflowIds, cancelChildren));
+    retryWakingWaiters(
+        "cancelWorkflows",
+        () -> {
+          WorkflowDAO.cancelWorkflows(ctx, workflowIds, cancelChildren);
+          return null;
+        });
   }
 
   /**
@@ -1744,7 +1766,8 @@ public class SystemDatabase implements AutoCloseable {
    * stale execution's timer no longer reaches it. Returns whether it cancelled the workflow.
    */
   public boolean cancelOwnedWorkflow(String workflowId, String ownerXid) {
-    return dbRetry(() -> WorkflowDAO.cancelOwnedWorkflow(ctx, workflowId, ownerXid));
+    return retryWakingWaiters(
+        "cancelOwnedWorkflow", () -> WorkflowDAO.cancelOwnedWorkflow(ctx, workflowId, ownerXid));
   }
 
   public void resumeWorkflows(
@@ -1866,7 +1889,8 @@ public class SystemDatabase implements AutoCloseable {
 
   /** See {@link WorkflowDAO#cancelTimedOutWorkflows}. */
   public List<String> cancelTimedOutWorkflows(int limit) {
-    return dbRetry(() -> WorkflowDAO.cancelTimedOutWorkflows(ctx, limit));
+    return retryWakingWaiters(
+        "cancelTimedOutWorkflows", () -> WorkflowDAO.cancelTimedOutWorkflows(ctx, limit));
   }
 
   public void transitionDelayedWorkflows() {

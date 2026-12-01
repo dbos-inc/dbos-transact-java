@@ -259,4 +259,40 @@ public class SuspendModeLaunchTest {
       }
     }
   }
+
+  /**
+   * With suspend mode on, getResult with suspend is refused on CockroachDB, and on Postgres reaches
+   * suspend mode, here the test provider's, which suspends nothing.
+   */
+  @Test
+  @ResourceLock("Entitlements log")
+  @ResourceLock(SUSPEND_BACKENDS_CREATED)
+  void getResultWithSuspendIsRefusedOnCockroachDB() throws Exception {
+    try (var conductor = new EntitlementsTest.FakeConductor()) {
+      conductor.entitle("{\"suspendWorkflows\": true}");
+      var config =
+          pgContainer.dbosConfig().withConductorDomain(conductor.url).withSuspendMode(true);
+      try (var dbos = new DBOS(config)) {
+        var service =
+            dbos.registerProxy(SuspendFlagService.class, new SuspendFlagServiceImpl(dbos));
+        dbos.launch();
+        var targetId = dbos.startWorkflow(service::target).workflowId();
+        assertEquals("x", dbos.<String, RuntimeException>getResult(targetId));
+
+        for (var call :
+            List.<java.util.function.Supplier<String>>of(
+                () -> service.getResultByHandleWithSuspend(targetId),
+                () -> service.getResultByIdWithSuspend(targetId))) {
+          if (PgContainer.USE_COCKROACH_DB) {
+            var thrown = assertThrows(IllegalStateException.class, call::get);
+            assertEquals(
+                "getResult with suspend is not supported on CockroachDB", thrown.getMessage());
+          } else {
+            var thrown = assertThrows(UnsupportedOperationException.class, call::get);
+            assertEquals("the test provider suspends nothing", thrown.getMessage());
+          }
+        }
+      }
+    }
+  }
 }

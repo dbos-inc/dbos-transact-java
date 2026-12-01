@@ -324,7 +324,7 @@ public class WorkflowDAO {
         update
             + (wakes ? " RETURNING workflow_uuid, result_waiter_ids" : " RETURNING workflow_uuid");
     var completed = new ArrayList<String>();
-    var waiters = new LinkedHashMap<String, String[]>();
+    var waiters = new LinkedHashMap<String, List<String>>();
     try (var stmt = conn.prepareStatement(sql)) {
       binder.bind(conn, stmt);
       try (var rs = stmt.executeQuery()) {
@@ -332,10 +332,7 @@ public class WorkflowDAO {
           var workflowId = rs.getString(1);
           completed.add(workflowId);
           if (wakes) {
-            var listed = rs.getArray(2);
-            if (listed != null) {
-              waiters.put(workflowId, (String[]) listed.getArray());
-            }
+            waiters.put(workflowId, resultWaiterIds(rs.getArray(2)));
           }
         }
       }
@@ -347,23 +344,49 @@ public class WorkflowDAO {
   }
 
   /** Makes due the waiters suspended on each completed workflow, keyed by its ID. */
-  static void wakeResultWaiters(Connection conn, String schema, Map<String, String[]> waiters)
+  static void wakeResultWaiters(Connection conn, String schema, Map<String, List<String>> waiters)
       throws SQLException {
-    if (waiters.values().stream().allMatch(w -> w.length == 0)) {
+    if (waiters.values().stream().allMatch(List::isEmpty)) {
       return;
     }
     var sql = wakeResultWaitersSql(schema);
     try (var stmt = conn.prepareStatement(sql)) {
       for (var entry : waiters.entrySet()) {
-        if (entry.getValue().length == 0) {
+        if (entry.getValue().isEmpty()) {
           continue;
         }
         stmt.setString(1, Constants.resultSuspendKey(entry.getKey()));
         stmt.setString(2, Constants.DBOS_WAIT_FIRST_SUSPEND_KEY);
-        stmt.setArray(3, conn.createArrayOf("text", entry.getValue()));
+        stmt.setArray(3, conn.createArrayOf("text", entry.getValue().toArray()));
         stmt.addBatch();
       }
       stmt.executeBatch();
+    }
+  }
+
+  /**
+   * A row's {@code result_waiter_ids}, which a client or a peer can write: anything but a
+   * one-dimensional array of text reads as no waiters, and NULL elements are dropped.
+   */
+  static List<String> resultWaiterIds(@Nullable Array listed) throws SQLException {
+    if (listed == null) {
+      return List.of();
+    }
+    try {
+      if (!(listed.getArray() instanceof Object[] elements)) {
+        return List.of();
+      }
+      var ids = new ArrayList<String>(elements.length);
+      for (var element : elements) {
+        if (element instanceof String id) {
+          ids.add(id);
+        } else if (element != null) {
+          return List.of();
+        }
+      }
+      return ids;
+    } finally {
+      listed.free();
     }
   }
 
@@ -637,10 +660,7 @@ public class WorkflowDAO {
           return false;
         }
         if (wakes) {
-          var listed = rs.getArray(1);
-          if (listed != null) {
-            wakeResultWaiters(conn, schema, Map.of(workflowId, (String[]) listed.getArray()));
-          }
+          wakeResultWaiters(conn, schema, Map.of(workflowId, resultWaiterIds(rs.getArray(1))));
         }
       }
     }
@@ -2071,15 +2091,24 @@ public class WorkflowDAO {
         """
             .formatted(ctx.schema(), SystemDatabase.NOW_EPOCH_MS);
 
-    completeWakingWaiters(
-        ctx,
-        sql,
-        (conn, stmt) -> {
-          stmt.setString(1, WorkflowState.CANCELLED.name());
-          stmt.setArray(2, conn.createArrayOf("text", workflowIds.toArray(String[]::new)));
-          stmt.setString(3, WorkflowState.SUCCESS.name());
-          stmt.setString(4, WorkflowState.ERROR.name());
-        });
+    var arrays = new ArrayList<Array>();
+    try {
+      completeWakingWaiters(
+          ctx,
+          sql,
+          (conn, stmt) -> {
+            var array = conn.createArrayOf("text", workflowIds.toArray(String[]::new));
+            arrays.add(array);
+            stmt.setString(1, WorkflowState.CANCELLED.name());
+            stmt.setArray(2, array);
+            stmt.setString(3, WorkflowState.SUCCESS.name());
+            stmt.setString(4, WorkflowState.ERROR.name());
+          });
+    } finally {
+      for (var array : arrays) {
+        array.free();
+      }
+    }
   }
 
   public static void resumeWorkflows(

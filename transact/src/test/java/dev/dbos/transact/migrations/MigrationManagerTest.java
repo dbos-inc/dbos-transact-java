@@ -3,6 +3,7 @@ package dev.dbos.transact.migrations;
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -1057,7 +1058,7 @@ class MigrationManagerTest {
                   + " AND column_name = 'result_waiter_ids'")) {
         assertTrue(rs.next());
         assertEquals("ARRAY", rs.getString(1));
-        assertEquals(null, rs.getString(2));
+        assertNull(rs.getString(2));
       }
       // Re-execute the DDL as well as the runner's normal already-current path.
       stmt.execute(migrations.get(135));

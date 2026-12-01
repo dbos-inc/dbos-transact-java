@@ -10,16 +10,20 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import dev.dbos.transact.Constants;
 import dev.dbos.transact.DBOS;
 import dev.dbos.transact.DBOSTestAccess;
+import dev.dbos.transact.database.DBTestAccess;
 import dev.dbos.transact.database.SystemDatabase;
 import dev.dbos.transact.utils.PgContainer;
 import dev.dbos.transact.workflow.Workflow;
 import dev.dbos.transact.workflow.WorkflowState;
 
+import java.sql.Connection;
 import java.sql.SQLException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 
 import com.zaxxer.hikari.HikariDataSource;
@@ -146,7 +150,11 @@ public class ResultWaiterWakeTest {
       try (var rs = stmt.executeQuery()) {
         assertTrue(rs.next());
         var array = rs.getArray(1);
-        return array == null ? null : List.of((String[]) array.getArray());
+        return array == null
+            ? null
+            : Arrays.asList((Object[]) array.getArray()).stream()
+                .map(e -> e == null ? null : e.toString())
+                .toList();
       }
     }
   }
@@ -248,6 +256,139 @@ public class ResultWaiterWakeTest {
             () -> dbos.<String, RuntimeException>retrieveWorkflow(failed.targetId()).getResult());
     assertEquals("failed", thrown.getMessage());
     assertWoken(failed);
+  }
+
+  /** The debouncer's take-over cancel of a silent debouncer workflow wakes its waiters too. */
+  @Test
+  void aDebouncerTakeoverWakesItsResultWaiters() throws Exception {
+    var awaited = start(false);
+    assertNull(
+        WorkflowDAO.takeOverDebouncerWorkflow(
+            DBTestAccess.context(sysdb),
+            awaited.targetId(),
+            null,
+            null,
+            UUID.randomUUID().toString(),
+            null));
+    assertEquals(WorkflowState.CANCELLED, state(awaited.targetId()));
+    assertWoken(awaited);
+  }
+
+  /**
+   * A waiter list a client or a peer wrote badly never stops a completion: NULL elements are
+   * skipped, and a list that is not one-dimensional wakes nothing.
+   */
+  @Test
+  void aMalformedWaiterListDoesNotStopTheCompletion() throws Exception {
+    // A NULL element, on the cancel and on the outcome.
+    var cancelled = start(false);
+    var succeeded = start(false);
+    for (var awaited : List.of(cancelled, succeeded)) {
+      execute(
+          "UPDATE \"dbos\".workflow_status SET result_waiter_ids = ARRAY[?, NULL, ?]::text[]"
+              + " WHERE workflow_uuid = ?",
+          awaited.waiters().get(0),
+          awaited.waiters().get(2),
+          awaited.targetId());
+    }
+    // A two-dimensional list.
+    var twoDimensional = start(false);
+    execute(
+        "UPDATE \"dbos\".workflow_status"
+            + " SET result_waiter_ids = ARRAY[ARRAY[?, ?], ARRAY[?, ?]]::text[]"
+            + " WHERE workflow_uuid = ?",
+        twoDimensional.waiters().get(0),
+        twoDimensional.waiters().get(1),
+        twoDimensional.waiters().get(2),
+        twoDimensional.other(),
+        twoDimensional.targetId());
+
+    dbos.cancelWorkflow(cancelled.targetId());
+    assertEquals(WorkflowState.CANCELLED, state(cancelled.targetId()));
+    dbos.cancelWorkflow(twoDimensional.targetId());
+    assertEquals(WorkflowState.CANCELLED, state(twoDimensional.targetId()));
+    impl.release.countDown();
+    assertEquals(
+        "done", dbos.<String, RuntimeException>retrieveWorkflow(succeeded.targetId()).getResult());
+
+    for (var awaited : List.of(cancelled, succeeded)) {
+      assertEquals(0L, delayUntil(awaited.waiters().get(0)));
+      assertNull(delayUntil(awaited.waiters().get(1)), "a waiter not listed stays suspended");
+      assertEquals(0L, delayUntil(awaited.waiters().get(2)));
+    }
+    for (var waiter : twoDimensional.waiters()) {
+      assertNull(delayUntil(waiter), "a list that is not one-dimensional wakes nothing");
+    }
+  }
+
+  /**
+   * A bulk cancel that deadlocks with a completion waking the cancelled workflow's waiter is
+   * replayed. The other transaction stands in for the completion: it holds the waiter's row and
+   * then reaches for the awaited one, which the cancel holds while it waits to wake the waiter. Its
+   * longer deadlock_timeout makes the cancel the one Postgres aborts.
+   */
+  @Test
+  void aCancelThatDeadlocksWithACompletionIsReplayed() throws Exception {
+    var awaited = start(false);
+    var waiter = awaited.waiters().get(0);
+    var pool = Executors.newFixedThreadPool(2);
+    try (var holder = dataSource.getConnection();
+        var observer = dataSource.getConnection()) {
+      holder.setAutoCommit(false);
+      try (var stmt = holder.createStatement()) {
+        stmt.execute("SET LOCAL deadlock_timeout = '30s'");
+      }
+      touch(holder, waiter);
+
+      var cancel =
+          pool.submit(
+              () -> {
+                sysdb.cancelWorkflows(List.of(awaited.targetId()), false);
+                return null;
+              });
+      waitForLockWaiters(observer, 1);
+
+      var holderDone =
+          pool.submit(
+              () -> {
+                touch(holder, awaited.targetId());
+                holder.commit();
+                return null;
+              });
+      holderDone.get(60, TimeUnit.SECONDS);
+      cancel.get(60, TimeUnit.SECONDS);
+    } finally {
+      pool.shutdownNow();
+    }
+    assertEquals(WorkflowState.CANCELLED, state(awaited.targetId()));
+    assertWoken(awaited);
+  }
+
+  private static void touch(Connection conn, String workflowId) throws SQLException {
+    try (var stmt =
+        conn.prepareStatement(
+            "UPDATE \"dbos\".workflow_status SET updated_at = updated_at WHERE workflow_uuid = ?")) {
+      stmt.setString(1, workflowId);
+      stmt.executeUpdate();
+    }
+  }
+
+  private static void waitForLockWaiters(Connection observer, int count) throws Exception {
+    var deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(20);
+    while (true) {
+      try (var stmt = observer.createStatement();
+          var rs =
+              stmt.executeQuery(
+                  "SELECT count(*) FROM pg_stat_activity"
+                      + " WHERE wait_event_type = 'Lock' AND datname = current_database()")) {
+        rs.next();
+        if (rs.getInt(1) >= count) {
+          return;
+        }
+      }
+      assertTrue(System.nanoTime() < deadline, "no transaction waited on a lock");
+      Thread.sleep(20);
+    }
   }
 
   /**

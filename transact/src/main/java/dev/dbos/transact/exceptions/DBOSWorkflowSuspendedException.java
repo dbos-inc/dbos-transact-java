@@ -73,6 +73,6 @@ public class DBOSWorkflowSuspendedException extends Error {
 
   /** The workflows whose results the workflow awaits, or empty if it awaits none. */
   public List<String> awaitedWorkflowIds() {
-    return awaitedWorkflowIds == null ? List.of() : awaitedWorkflowIds;
+    return awaitedWorkflowIds;
   }
 }

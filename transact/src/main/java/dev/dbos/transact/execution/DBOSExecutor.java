@@ -1821,10 +1821,6 @@ public class DBOSExecutor implements AutoCloseable {
         () -> systemDatabase.getWorkflowStatus(workflowId), "DBOS.getWorkflowStatus", null);
   }
 
-  public <T, E extends Exception> T getResult(String workflowId, boolean failIfMissing) throws E {
-    return getResult(workflowId, failIfMissing, false);
-  }
-
   public <T, E extends Exception> T getResult(
       String workflowId, boolean failIfMissing, boolean suspend) throws E {
     // Refused before the step takes its ID, so a refused call moves no counter.
@@ -1838,10 +1834,6 @@ public class DBOSExecutor implements AutoCloseable {
         },
         "DBOS.getResult",
         workflowId);
-  }
-
-  public <T, E extends Exception> T getResult(String workflowId, Future<T> futureResult) throws E {
-    return getResult(workflowId, futureResult, false);
   }
 
   @SuppressWarnings("unchecked")
