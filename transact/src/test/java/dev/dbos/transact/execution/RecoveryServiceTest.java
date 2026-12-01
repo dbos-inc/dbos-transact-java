@@ -107,7 +107,8 @@ class RecoveryServiceTest {
 
       assertEquals(5, pending.size());
 
-      var recovered = dbosExecutor.recoverPendingWorkflows(List.of(dbosExecutor.executorId()));
+      var recovered =
+          dbosExecutor.recoverPendingWorkflows(List.of(dbosExecutor.executorId()), null);
       assertEquals(5, recovered.size());
 
       // Recovery re-enqueued them; the queue is what runs them.
@@ -148,7 +149,7 @@ class RecoveryServiceTest {
       setWorkflowStateToPending(dataSource);
 
       List<String> pending =
-          dbosExecutor.recoverPendingWorkflows(List.of(dbosExecutor.executorId()));
+          dbosExecutor.recoverPendingWorkflows(List.of(dbosExecutor.executorId()), null);
       assertEquals(5, pending.size());
 
       for (var workflowId : pending) {
@@ -252,7 +253,8 @@ class RecoveryServiceTest {
       // Hold the dispatch so the re-enqueued row can be inspected before anything claims it.
       queueService.pause();
       try {
-        var recovered = dbosExecutor.recoverPendingWorkflows(List.of(dbosExecutor.executorId()));
+        var recovered =
+            dbosExecutor.recoverPendingWorkflows(List.of(dbosExecutor.executorId()), null);
         assertEquals(List.of(wfid), recovered);
 
         // A workflow that never had a queue of its own goes onto the internal one, and gives up
@@ -288,7 +290,8 @@ class RecoveryServiceTest {
       // Naming an executor that owns nothing moves nothing. This is what makes a repeated
       // recovery request cost nothing: once a live executor has claimed a row, a later sweep for
       // the executor it was recovered from no longer matches it.
-      assertEquals(List.of(), dbosExecutor.recoverPendingWorkflows(List.of("some-other-executor")));
+      assertEquals(
+          List.of(), dbosExecutor.recoverPendingWorkflows(List.of("some-other-executor"), null));
       assertEquals(WorkflowState.PENDING.name(), DBUtils.getWorkflowRow(dataSource, wfid).status());
     }
   }
@@ -316,7 +319,8 @@ class RecoveryServiceTest {
       setRecoveryAttempts(dataSource, "wf-dlq-doomed", 1000);
 
       // Recovery itself has nothing to say about any of this: it re-enqueues all three.
-      var recovered = dbosExecutor.recoverPendingWorkflows(List.of(dbosExecutor.executorId()));
+      var recovered =
+          dbosExecutor.recoverPendingWorkflows(List.of(dbosExecutor.executorId()), null);
       assertEquals(3, recovered.size());
 
       for (var id : List.of("wf-dlq-before", "wf-dlq-after")) {
@@ -366,7 +370,7 @@ class RecoveryServiceTest {
       setRecoveryAttempts(dataSource, "wf-dlq-boundary-refused", firstRefused);
 
       assertEquals(
-          2, dbosExecutor.recoverPendingWorkflows(List.of(dbosExecutor.executorId())).size());
+          2, dbosExecutor.recoverPendingWorkflows(List.of(dbosExecutor.executorId()), null).size());
 
       var allowed = dbos.retrieveWorkflow("wf-dlq-boundary-allowed");
       allowed.getResult();

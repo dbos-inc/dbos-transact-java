@@ -133,7 +133,7 @@ public class AdminServer implements AutoCloseable {
     List<String> executorIds =
         JsonUtility.fromJson(exchange.getRequestBody(), new TypeReference<>() {});
     logger.debug("workflowRecovery executors {}", executorIds);
-    sendMappedJson(exchange, 200, dbosExecutor.recoverPendingWorkflows(executorIds));
+    sendMappedJson(exchange, 200, dbosExecutor.recoverPendingWorkflows(executorIds, null));
   }
 
   private void deactivate(HttpExchange exchange) throws IOException {

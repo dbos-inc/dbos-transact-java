@@ -192,7 +192,8 @@ public class OwnershipFenceTest {
     } else {
       var executor = DBOSTestAccess.getDbosExecutor(dbos);
       assertEquals(
-          List.of(workflowId), executor.recoverPendingWorkflows(List.of(executor.executorId())));
+          List.of(workflowId),
+          executor.recoverPendingWorkflows(List.of(executor.executorId()), null));
     }
 
     // The new execution runs the whole workflow while the original is held in its step.

@@ -68,7 +68,7 @@ class AdminServerTest {
     }
 
     List<String> param = List.of("local");
-    when(mockExec.recoverPendingWorkflows(eq(param))).thenReturn(recovered);
+    when(mockExec.recoverPendingWorkflows(eq(param), isNull())).thenReturn(recovered);
 
     try (var server = new AdminServer(port, mockExec, mockDB)) {
       server.start();
@@ -86,7 +86,7 @@ class AdminServerTest {
     }
 
     List<String> param = List.of("local");
-    when(mockExec.recoverPendingWorkflows(eq(param))).thenReturn(recovered);
+    when(mockExec.recoverPendingWorkflows(eq(param), isNull())).thenReturn(recovered);
 
     try (var server = new AdminServer(port, mockExec, mockDB)) {
       server.start();
@@ -177,7 +177,7 @@ class AdminServerTest {
     }
 
     List<String> param = List.of("local");
-    when(mockExec.recoverPendingWorkflows(eq(param))).thenReturn(recovered);
+    when(mockExec.recoverPendingWorkflows(eq(param), isNull())).thenReturn(recovered);
 
     try (var server = new AdminServer(port, mockExec, mockDB)) {
       server.start();

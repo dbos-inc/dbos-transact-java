@@ -1725,7 +1725,7 @@ public class DBOSExecutor implements AutoCloseable {
       throw new IllegalStateException(
           "DBOS.recoverWorkflows cannot be called from within a workflow or step");
     }
-    return recoverPendingWorkflows(executorIds).stream()
+    return recoverPendingWorkflows(executorIds, null).stream()
         .map(this::<Object, Exception>retrieveWorkflow)
         .toList();
   }
@@ -1884,19 +1884,15 @@ public class DBOSExecutor implements AutoCloseable {
   // AdminServer / Conductor methods
 
   /**
-   * Returns the given executors' abandoned workflows to their queues, on every application version,
-   * and reports which moved.
+   * Returns the given executors' abandoned workflows to their queues, and reports which moved: on
+   * {@code version} only when one is given, on every application version otherwise.
    *
    * <p>Recovery re-enqueues rather than executing in this process, so every recovered workflow
    * starts through the queue's atomic ENQUEUED -> PENDING claim. That handoff admits exactly one
    * runner, which is what makes a duplicate recovery request cost nothing, and it lets the whole
    * fleet share a backlog instead of leaving it to the one executor that found it.
    */
-  public List<String> recoverPendingWorkflows(List<String> executorIds) {
-    return recoverPendingWorkflows(executorIds, null);
-  }
-
-  List<String> recoverPendingWorkflows(List<String> executorIds, @Nullable String version) {
+  public List<String> recoverPendingWorkflows(List<String> executorIds, @Nullable String version) {
     Objects.requireNonNull(executorIds);
 
     var byExecutor =

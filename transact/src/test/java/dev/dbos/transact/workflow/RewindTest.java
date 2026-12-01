@@ -669,7 +669,7 @@ public class RewindTest {
     // run the target again or be refused, because the first left it ENQUEUED.
     DBUtils.setWorkflowState(dataSource, repairerId, WorkflowState.PENDING.name());
     var executor = DBOSTestAccess.getDbosExecutor(dbos);
-    var recovered = executor.recoverPendingWorkflows(List.of(executor.executorId()));
+    var recovered = executor.recoverPendingWorkflows(List.of(executor.executorId()), null);
     assertTrue(recovered.contains(repairerId), "repairer was not recovered");
     assertEquals(2, dbos.retrieveWorkflow(repairerId).getResult());
 
@@ -693,7 +693,7 @@ public class RewindTest {
     // That step's checkpoint is what keeps a recovered caller from rewinding the target again.
     DBUtils.setWorkflowState(dataSource, callerId, WorkflowState.PENDING.name());
     var executor = DBOSTestAccess.getDbosExecutor(dbos);
-    var recovered = executor.recoverPendingWorkflows(List.of(executor.executorId()));
+    var recovered = executor.recoverPendingWorkflows(List.of(executor.executorId()), null);
     assertTrue(recovered.contains(callerId), "caller was not recovered");
     assertEquals(targetId, dbos.retrieveWorkflow(callerId).getResult());
     assertEquals(2, impl.runsOf("stepRewinder"));

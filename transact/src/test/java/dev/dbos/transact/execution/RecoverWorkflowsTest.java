@@ -239,7 +239,7 @@ class RecoverWorkflowsTest {
       // The recovery Conductor and the admin endpoint run re-enqueues it on its own version,
       // which this process does not run
       var recovered =
-          DBOSTestAccess.getDbosExecutor(dbos).recoverPendingWorkflows(List.of(executorId));
+          DBOSTestAccess.getDbosExecutor(dbos).recoverPendingWorkflows(List.of(executorId), null);
       assertEquals(List.of(wfid), recovered);
       var requeued = dbos.getWorkflowStatus(wfid).orElseThrow();
       assertEquals(WorkflowState.ENQUEUED, requeued.status());

@@ -197,7 +197,8 @@ public class RecvAcrossRecoveryTest {
       // Every earlier executor counts as dead, as Cloud's sweep of unknown executors treats them:
       // an abandoned one may have claimed the workflow from the queue before it was closed.
       replaced.add(previous.executorId());
-      DBOSTestAccess.getDbosExecutor(next.dbos()).recoverPendingWorkflows(List.copyOf(replaced));
+      DBOSTestAccess.getDbosExecutor(next.dbos())
+          .recoverPendingWorkflows(List.copyOf(replaced), null);
       if (handOff.equals("abandon")) {
         // Each abandoned executor runs on through the next hand-off; closing it after that keeps
         // the database's connections in bounds.
@@ -232,7 +233,7 @@ public class RecvAcrossRecoveryTest {
         break;
       }
       // An abandoned executor closed after the last hand-off may have held the workflow.
-      last.recoverPendingWorkflows(List.copyOf(replaced));
+      last.recoverPendingWorkflows(List.copyOf(replaced), null);
       status = client.getWorkflowStatus(workflowId).orElseThrow();
       // ENQUEUED right after a recovery, PENDING while an executor runs it.
       if (status.status() != WorkflowState.PENDING && status.status() != WorkflowState.ENQUEUED) {

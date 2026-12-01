@@ -786,7 +786,7 @@ public class StaticQueuesTest {
     // two workflows this executor is still running alone -- they are PENDING under "local", which
     // this sweep does not name, so they keep the two concurrency slots they are actually using.
     var executor = DBOSTestAccess.getDbosExecutor(dbos);
-    List<String> recovered = executor.recoverPendingWorkflows(List.of("other"));
+    List<String> recovered = executor.recoverPendingWorkflows(List.of("other"), null);
     assertEquals(List.of(handle3.workflowId()), recovered);
 
     assertEquals(2, impl.counter.get());
