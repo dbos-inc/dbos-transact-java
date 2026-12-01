@@ -1,18 +1,21 @@
 package dev.dbos.transact.spi;
 
 import java.time.Duration;
+import java.util.List;
 
 import org.jspecify.annotations.Nullable;
 
 /**
- * Suspend mode for {@code recv} and {@code sleep}: a waiting recv or a sleep suspends its workflow
- * in the database as SUSPENDED instead of holding a thread and an executor slot. A send on the
- * recv's topic, the recv's timeout, or the end of the sleep makes the workflow due, a background
- * pass re-enqueues it, and the replayed call returns.
+ * Suspend mode for {@code recv}, {@code sleep} and {@code getResult}: a waiting recv, a sleep or a
+ * wait for another workflow's result suspends its workflow in the database as SUSPENDED instead of
+ * holding a thread and an executor slot. A send on the recv's topic, the recv's timeout, the end of
+ * the sleep, or the completion of the awaited workflow makes the workflow due, a background pass
+ * re-enqueues it, and the replayed call returns.
  *
- * <p>The send side belongs to DBOS Transact, which wakes a suspended receiver on every send whether
- * or not suspend mode is on, so a sender without suspend mode, such as a {@code DBOSClient}, still
- * wakes a recv another process suspended.
+ * <p>The send and completion sides belong to DBOS Transact, which wakes a suspended receiver on
+ * every send, and the workflows awaiting a result on every completion, whether or not suspend mode
+ * is on, so a sender or an executor without suspend mode still wakes a workflow another process
+ * suspended.
  */
 public interface SuspendBackend {
   /**
@@ -60,11 +63,27 @@ public interface SuspendBackend {
   Duration sleepSuspend(String workflowId, int functionId, Duration duration, String ownerXid);
 
   /**
+   * Suspends the workflow until any of {@code awaitedWorkflowIds} completes, adding it to each
+   * one's {@code result_waiter_ids}, whose completion wakes it.
+   *
+   * <p>Returns without suspending when the caller must wait in its thread instead: one of them is
+   * already complete or has no row, or the workflow awaits only itself. The default, for enterprise
+   * builds that predate this method, always returns.
+   *
+   * @param workflowId the calling workflow
+   * @param awaitedWorkflowIds the workflows whose results it awaits
+   * @param ownerXid the token of the execution making the call, which must still own the workflow
+   * @throws dev.dbos.transact.exceptions.DBOSWorkflowSuspendedException once the workflow is
+   *     suspended
+   */
+  default void resultSuspend(String workflowId, List<String> awaitedWorkflowIds, String ownerXid) {}
+
+  /**
    * One pass of the background job that re-enqueues this application's SUSPENDED workflows whose
    * wake time has come: the recv's timeout, the end of the sleep, or zero, which a send on the
-   * awaited topic sets. Each goes back on the queue it was on, or the internal queue if it had
-   * none. DBOS calls this on a fixed delay in every process with suspend mode on; the
-   * implementation decides which of them does the work.
+   * awaited topic, or the completion of an awaited workflow, sets. Each goes back on the queue it
+   * was on, or the internal queue if it had none. DBOS calls this on a fixed delay in every process
+   * with suspend mode on; the implementation decides which of them does the work.
    */
   void transitionSuspendedWorkflows();
 }
