@@ -309,10 +309,9 @@ public class WorkflowDAO {
   private static List<String> completeWakingWaiters(
       DbContext ctx, String update, CompletionBinder binder) throws SQLException {
     try (var conn = ctx.getConnection()) {
-      if (ctx.isCockroach()) {
-        return complete(ctx, conn, update, binder);
-      }
-      return SqlTransaction.call(conn, c -> complete(ctx, c, update, binder));
+      return ctx.isCockroach()
+          ? complete(ctx, conn, update, binder)
+          : SqlTransaction.call(conn, c -> complete(ctx, c, update, binder));
     }
   }
 
