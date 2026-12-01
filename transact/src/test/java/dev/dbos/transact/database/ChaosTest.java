@@ -189,7 +189,7 @@ public class ChaosTest {
       var directUrl = pg.getJdbcUrl().replaceFirst("/[^/]+$", "/dbos_test_db");
       MigrationManager.runMigrations(directUrl, pg.getUsername(), pg.getPassword(), "dbos", true);
 
-      try (var toxiContainer = new ToxiproxyContainer("ghcr.io/shopify/toxiproxy:2.9.0")) {
+      try (var toxiContainer = new ToxiproxyContainer("ghcr.io/shopify/toxiproxy:2.13.0")) {
         toxiContainer.withNetwork(network);
         toxiContainer.start();
 
