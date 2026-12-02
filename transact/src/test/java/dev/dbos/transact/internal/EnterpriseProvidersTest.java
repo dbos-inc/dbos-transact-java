@@ -3,12 +3,18 @@ package dev.dbos.transact.internal;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import dev.dbos.transact.conductor.ConductorConnection;
+import dev.dbos.transact.conductor.ConductorOptions;
+import dev.dbos.transact.spi.EnterpriseEngine;
 import dev.dbos.transact.spi.EnterpriseProvider;
+import dev.dbos.transact.spi.SuspendBackend;
 import dev.dbos.transact.spi.TestEnterpriseProvider;
+import dev.dbos.transact.utils.LogCapture;
 
 import java.net.URL;
 import java.net.URLClassLoader;
@@ -16,10 +22,55 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
 
+import ch.qos.logback.classic.Level;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 public class EnterpriseProvidersTest {
+
+  /** A provider whose constructor refuses this DBOS, as one built for another version does. */
+  public static final class Refusing implements EnterpriseProvider {
+    static final String REASON = "built for another dev.dbos:transact";
+
+    public Refusing() {
+      throw new IllegalStateException(REASON);
+    }
+
+    @Override
+    public ConductorConnection createConductor(EnterpriseEngine engine, ConductorOptions options) {
+      throw new UnsupportedOperationException();
+    }
+
+    @Override
+    public SuspendBackend createSuspendBackend(EnterpriseEngine engine) {
+      throw new UnsupportedOperationException();
+    }
+  }
+
+  /** A second provider class, beside {@link TestEnterpriseProvider}. */
+  public static final class Another implements EnterpriseProvider {
+    @Override
+    public ConductorConnection createConductor(EnterpriseEngine engine, ConductorOptions options) {
+      throw new UnsupportedOperationException();
+    }
+
+    @Override
+    public SuspendBackend createSuspendBackend(EnterpriseEngine engine) {
+      throw new UnsupportedOperationException();
+    }
+  }
+
+  /**
+   * A loader that sees the test class path's registration, and {@code provider}'s in {@code dir}.
+   */
+  static URLClassLoader registering(Path dir, Class<? extends EnterpriseProvider> provider)
+      throws Exception {
+    var registration = dir.resolve("META-INF/services/" + EnterpriseProvider.class.getName());
+    Files.createDirectories(registration.getParent());
+    Files.writeString(registration, provider.getName() + "\n");
+    return new URLClassLoader(
+        new URL[] {dir.toUri().toURL()}, EnterpriseProvidersTest.class.getClassLoader());
+  }
 
   @Test
   public void loadsTheRegisteredProvider() {
@@ -39,6 +90,42 @@ public class EnterpriseProvidersTest {
           TestEnterpriseProvider.class, EnterpriseProviders.load(EnterpriseProviders.CONDUCTOR));
     } finally {
       thread.setContextClassLoader(previous);
+    }
+  }
+
+  @Test
+  public void findsTheRegisteredProvider() {
+    assertInstanceOf(TestEnterpriseProvider.class, EnterpriseProviders.find("Some feature"));
+  }
+
+  @Test
+  public void findsNoneWhereNoneIsRegistered() throws Exception {
+    try (var empty = new URLClassLoader(new URL[0], null)) {
+      assertNull(EnterpriseProviders.find("Some feature", List.of(empty)));
+    }
+  }
+
+  @Test
+  public void findsNoneAndWarnsWhenAProviderRefusesThisDbos(@TempDir Path dir) throws Exception {
+    try (var loader = registering(dir, Refusing.class);
+        var logs = new LogCapture(EnterpriseProviders.class)) {
+      assertNull(EnterpriseProviders.find("Refused feature", List.of(loader)));
+      var warnings = logs.messages(Level.WARN, "Refused feature is off");
+      assertEquals(1, warnings.size(), warnings::toString);
+      assertTrue(warnings.get(0).contains(Refusing.class.getName()), warnings.get(0));
+      assertTrue(warnings.get(0).endsWith(": " + Refusing.REASON), warnings.get(0));
+    }
+  }
+
+  @Test
+  public void findsNoneAndWarnsWhenMoreThanOneIsRegistered(@TempDir Path dir) throws Exception {
+    try (var loader = registering(dir, Another.class);
+        var logs = new LogCapture(EnterpriseProviders.class)) {
+      assertNull(EnterpriseProviders.find("Shared feature", List.of(loader)));
+      var warnings = logs.messages(Level.WARN, "Shared feature is off");
+      assertEquals(1, warnings.size(), warnings::toString);
+      assertTrue(warnings.get(0).contains("Found more than one"), warnings.get(0));
+      assertTrue(warnings.get(0).contains(Another.class.getName()), warnings.get(0));
     }
   }
 

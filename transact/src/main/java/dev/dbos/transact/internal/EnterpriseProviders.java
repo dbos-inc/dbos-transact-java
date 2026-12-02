@@ -11,13 +11,19 @@ import java.util.ServiceConfigurationError;
 import java.util.ServiceLoader;
 import java.util.regex.Pattern;
 
+import org.jspecify.annotations.Nullable;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
 /**
  * Finds the {@link EnterpriseProvider} on the class path: the one entry point through which the
  * {@code dev.dbos:transact-enterprise} artifact provides every enterprise feature, registered with
- * {@link ServiceLoader}. A feature that needs a license is loaded only once {@link
+ * {@link ServiceLoader}. A feature that needs a license is started only once {@link
  * Entitlements#require} has passed for it.
  */
 public final class EnterpriseProviders {
+  private static final Logger logger = LoggerFactory.getLogger(EnterpriseProviders.class);
+
   public static final String ENTERPRISE_ARTIFACT = "dev.dbos:transact-enterprise";
 
   /** What needs the provider when DBOS connects to Conductor, which needs no entitlement. */
@@ -46,6 +52,44 @@ public final class EnterpriseProviders {
    *     initialize
    */
   public static EnterpriseProvider load(String feature) {
+    var loaders = loaders();
+    List<EnterpriseProvider> found;
+    try {
+      found = instantiate(loaders);
+    } catch (ServiceConfigurationError e) {
+      throw new IllegalStateException(reason(e), e);
+    }
+    var legacy = found.isEmpty() && hasLegacyRegistration(loaders);
+    return select(found, DBOS.version(), feature, legacy);
+  }
+
+  /**
+   * Returns the registered {@link EnterpriseProvider}, looked up as {@link #load} does, or null if
+   * none is, for a feature that is on only when the provider is there. A provider that fails to
+   * initialize, or more than one, also returns null, with a warning naming {@code feature}.
+   *
+   * @param feature what the provider would turn on, as the warning names it
+   */
+  public static @Nullable EnterpriseProvider find(String feature) {
+    return find(feature, loaders());
+  }
+
+  static @Nullable EnterpriseProvider find(String feature, List<ClassLoader> loaders) {
+    List<EnterpriseProvider> found;
+    try {
+      found = instantiate(loaders);
+    } catch (ServiceConfigurationError e) {
+      logger.warn("{} is off: {}", feature, reason(e));
+      return null;
+    }
+    if (found.size() > 1) {
+      logger.warn("{} is off: {}", feature, moreThanOne(found));
+      return null;
+    }
+    return found.isEmpty() ? null : found.get(0);
+  }
+
+  private static List<ClassLoader> loaders() {
     var loaders = new ArrayList<ClassLoader>();
     var context = Thread.currentThread().getContextClassLoader();
     if (context != null) {
@@ -55,29 +99,40 @@ public final class EnterpriseProviders {
     if (own != context) {
       loaders.add(own);
     }
+    return loaders;
+  }
 
-    // One instance per provider class, constructed once: a loader that delegates to its parent sees
-    // the parent's registrations too, so duplicates are dropped before they are instantiated.
+  /**
+   * One instance per provider class, constructed once: a loader that delegates to its parent sees
+   * the parent's registrations too, so duplicates are dropped before they are instantiated.
+   *
+   * @throws ServiceConfigurationError if a provider's constructor rejects this DBOS
+   */
+  private static List<EnterpriseProvider> instantiate(List<ClassLoader> loaders) {
     var providers = new LinkedHashMap<Class<?>, EnterpriseProvider>();
-    try {
-      for (var loader : loaders) {
-        ServiceLoader.load(EnterpriseProvider.class, loader).stream()
-            .filter(provider -> !providers.containsKey(provider.type()))
-            .forEach(provider -> providers.put(provider.type(), provider.get()));
-      }
-    } catch (ServiceConfigurationError e) {
-      // A provider's constructor rejected this DBOS, e.g. for a version mismatch. Its own message
-      // says why; ServiceLoader's names the provider.
-      var cause = e.getCause();
-      var message =
-          cause != null && cause.getMessage() != null
-              ? e.getMessage() + ": " + cause.getMessage()
-              : e.getMessage();
-      throw new IllegalStateException(message, e);
+    for (var loader : loaders) {
+      ServiceLoader.load(EnterpriseProvider.class, loader).stream()
+          .filter(provider -> !providers.containsKey(provider.type()))
+          .forEach(provider -> providers.put(provider.type(), provider.get()));
     }
-    var found = List.copyOf(providers.values());
-    var legacy = found.isEmpty() && hasLegacyRegistration(loaders);
-    return select(found, DBOS.version(), feature, legacy);
+    return List.copyOf(providers.values());
+  }
+
+  // A provider's constructor rejected this DBOS, e.g. for a version mismatch. Its own message says
+  // why; ServiceLoader's names the provider.
+  private static String reason(ServiceConfigurationError e) {
+    var cause = e.getCause();
+    return cause != null && cause.getMessage() != null
+        ? e.getMessage() + ": " + cause.getMessage()
+        : e.getMessage();
+  }
+
+  private static String moreThanOne(List<EnterpriseProvider> providers) {
+    var names = providers.stream().map(p -> p.getClass().getName()).toList();
+    return "Found more than one "
+        + EnterpriseProvider.class.getSimpleName()
+        + " on the class path: "
+        + names;
   }
 
   /** Whether any of {@code loaders} sees a 1.3-or-earlier enterprise registration. */
@@ -119,12 +174,7 @@ public final class EnterpriseProviders {
               + versionAdvice(version, "Add"));
     }
     if (providers.size() > 1) {
-      var names = providers.stream().map(p -> p.getClass().getName()).toList();
-      throw new IllegalStateException(
-          "Found more than one "
-              + EnterpriseProvider.class.getSimpleName()
-              + " on the class path: "
-              + names);
+      throw new IllegalStateException(moreThanOne(providers));
     }
     return providers.get(0);
   }

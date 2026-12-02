@@ -1,7 +1,10 @@
 package dev.dbos.transact.spi;
 
+import dev.dbos.transact.DBOS;
 import dev.dbos.transact.conductor.ConductorConnection;
 import dev.dbos.transact.conductor.ConductorOptions;
+
+import org.jspecify.annotations.Nullable;
 
 /**
  * Builds what {@code dev.dbos:transact-enterprise} provides to a DBOS instance: the Conductor
@@ -18,7 +21,9 @@ import dev.dbos.transact.conductor.ConductorOptions;
  *
  * <p>DBOS requires exactly one implementation when a Conductor key is set in {@code DBOSConfig},
  * when running in DBOS Cloud, or when an enterprise feature such as {@code suspendMode} is turned
- * on, and fails at launch without one.
+ * on, and fails at launch without one. Otherwise, unless a {@link KafkaIntegration} is registered,
+ * DBOS looks for one at each launch to build its Kafka consumers, and launches without them when it
+ * finds none, more than one, or one that refuses this DBOS Transact.
  */
 public interface EnterpriseProvider {
   /**
@@ -41,4 +46,16 @@ public interface EnterpriseProvider {
    * @return suspend mode for the instance
    */
   SuspendBackend createSuspendBackend(EnterpriseEngine engine);
+
+  /**
+   * Builds the Kafka consumers of {@code dbos}. DBOS calls this during launch when no {@link
+   * KafkaIntegration} is registered, once the system database is open, and then uses the returned
+   * integration as a registered one.
+   *
+   * @param dbos the DBOS instance, among whose registered workflows the consumers are
+   * @return the integration, or null for no Kafka consumers
+   */
+  default @Nullable KafkaIntegration createKafkaIntegration(DBOS dbos) {
+    return null;
+  }
 }

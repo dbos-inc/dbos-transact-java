@@ -43,7 +43,9 @@ import dev.dbos.transact.internal.WorkflowRegistry;
 import dev.dbos.transact.json.DBOSSerializer;
 import dev.dbos.transact.json.JsonUtility;
 import dev.dbos.transact.json.SerializationUtil;
+import dev.dbos.transact.spi.EnterpriseEngine;
 import dev.dbos.transact.spi.EnterpriseProvider;
+import dev.dbos.transact.spi.KafkaIntegration;
 import dev.dbos.transact.spi.SuspendBackend;
 import dev.dbos.transact.spi.WorkflowFork;
 import dev.dbos.transact.spi.WorkflowRewind;
@@ -203,6 +205,7 @@ public class DBOSExecutor implements AutoCloseable {
   private final @Nullable ConductorOptions conductorOptions;
   private @Nullable EnterpriseProvider enterpriseProvider;
   private @Nullable SuspendBackend suspendBackend;
+  private @Nullable KafkaIntegration kafkaIntegration;
   private final AtomicBoolean suspendPassRunning = new AtomicBoolean();
   private ConductorConnection conductor;
   private ExecutorService executorService;
@@ -304,7 +307,8 @@ public class DBOSExecutor implements AutoCloseable {
       List<Queue> queues,
       Set<StepCheckpointStore> stepCheckpointStores,
       boolean keepCompletedStepCheckpoints,
-      AlertHandler alertHandler) {
+      AlertHandler alertHandler,
+      @Nullable KafkaIntegration kafkaIntegration) {
 
     if (isRunning.compareAndSet(false, true)) {
       logger.info("DBOS Executor starting");
@@ -362,8 +366,8 @@ public class DBOSExecutor implements AutoCloseable {
       // The provider is another artifact's code, so build what it provides before anything else
       // starts: if one throws, launch fails with no queue, scheduler or listener running. It was
       // loaded only if some feature needs it.
+      var engine = new DBOSEnterpriseEngine(this, systemDatabase);
       if (enterpriseProvider != null) {
-        var engine = new DBOSEnterpriseEngine(this, systemDatabase);
         if (conductorOptions != null) {
           conductor = enterpriseProvider.createConductor(engine, conductorOptions);
         }
@@ -371,6 +375,7 @@ public class DBOSExecutor implements AutoCloseable {
           suspendBackend = enterpriseProvider.createSuspendBackend(engine);
         }
       }
+      var kafka = kafkaIntegration != null ? kafkaIntegration : providedKafkaIntegration(dbos);
       // Handed to the executor service: a refresh waits for a pool connection, and this scheduler
       // also fires workflow timeouts.
       timeoutScheduler.scheduleWithFixedDelay(
@@ -386,6 +391,10 @@ public class DBOSExecutor implements AutoCloseable {
             "Current version {} is not the latest version. Latest version is {}",
             this.appVersion,
             latest.versionName());
+      }
+
+      if (kafka != null) {
+        startKafkaIntegration(kafka, engine);
       }
 
       // Conductor decides which executors are gone and issues the recovery itself, so a sweep
@@ -485,6 +494,33 @@ public class DBOSExecutor implements AutoCloseable {
     return enterpriseProvider;
   }
 
+  // An application without consumers needs no provider, so one that cannot be used is a warning,
+  // not a failed launch. The one loaded for Conductor or suspend mode, if any, builds it.
+  private @Nullable KafkaIntegration providedKafkaIntegration(DBOS dbos) {
+    var provider =
+        enterpriseProvider != null
+            ? enterpriseProvider
+            : EnterpriseProviders.find(Entitlements.MESSAGE_QUEUE_INTEGRATION.description());
+    return provider == null ? null : provider.createKafkaIntegration(dbos);
+  }
+
+  // Before self-recovery and the queue service, so nothing dequeues before the Kafka queues are
+  // registered. The entitlement is checked only for an integration with consumers.
+  private void startKafkaIntegration(KafkaIntegration kafka, EnterpriseEngine engine) {
+    if (!kafka.active()) {
+      return;
+    }
+    // Set first, so a launch that fails from here on stops it.
+    kafkaIntegration = kafka;
+    Entitlements.require(
+        List.of(Entitlements.MESSAGE_QUEUE_INTEGRATION),
+        config.transactEnterpriseKey(),
+        config.conductorKey(),
+        config.conductorDomain(),
+        dbosCloud);
+    kafka.start(engine);
+  }
+
   @Override
   public void close() {
     if (isRunning.compareAndSet(true, false)) {
@@ -494,6 +530,13 @@ public class DBOSExecutor implements AutoCloseable {
       // leaves none of the others running. The first failure is thrown at the end, with the rest
       // attached to it.
       var failures = new ArrayList<Throwable>();
+
+      // First, so nothing is enqueued while the rest stops.
+      var kafka = kafkaIntegration;
+      kafkaIntegration = null;
+      if (kafka != null) {
+        closeStep(failures, kafka::stop);
+      }
 
       var admin = adminServer;
       adminServer = null;
@@ -589,6 +632,14 @@ public class DBOSExecutor implements AutoCloseable {
   }
 
   // package private methods for test purposes
+  @Nullable AdminServer adminServer() {
+    return adminServer;
+  }
+
+  @Nullable ConductorConnection conductor() {
+    return conductor;
+  }
+
   boolean usingThreadPoolExecutor() {
     return this.executorService instanceof ThreadPoolExecutor;
   }
