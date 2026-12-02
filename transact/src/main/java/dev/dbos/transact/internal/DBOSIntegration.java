@@ -8,6 +8,7 @@ import dev.dbos.transact.execution.DBOSExecutor;
 import dev.dbos.transact.execution.DBOSLifecycleListener;
 import dev.dbos.transact.execution.RegisteredWorkflow;
 import dev.dbos.transact.execution.RegisteredWorkflowInstance;
+import dev.dbos.transact.spi.KafkaIntegration;
 import dev.dbos.transact.workflow.SerializationStrategy;
 import dev.dbos.transact.workflow.Workflow;
 import dev.dbos.transact.workflow.WorkflowHandle;
@@ -41,18 +42,21 @@ public class DBOSIntegration {
   private final Supplier<DBOSExecutor> executorSupplier;
   private final Consumer<DBOSLifecycleListener> listenerConsumer;
   private final Consumer<StepCheckpointStore> checkpointStoreConsumer;
+  private final Consumer<KafkaIntegration> kafkaIntegrationConsumer;
 
   public DBOSIntegration(
       @NonNull DBOSConfig config,
       @NonNull WorkflowRegistry workflowRegistry,
       @NonNull Supplier<DBOSExecutor> executorSupplier,
       @NonNull Consumer<DBOSLifecycleListener> lifecycleConsumer,
-      @NonNull Consumer<StepCheckpointStore> checkpointStoreConsumer) {
+      @NonNull Consumer<StepCheckpointStore> checkpointStoreConsumer,
+      @NonNull Consumer<KafkaIntegration> kafkaIntegrationConsumer) {
     this.config = Objects.requireNonNull(config);
     this.workflowRegistry = Objects.requireNonNull(workflowRegistry);
     this.executorSupplier = Objects.requireNonNull(executorSupplier);
     this.listenerConsumer = Objects.requireNonNull(lifecycleConsumer);
     this.checkpointStoreConsumer = Objects.requireNonNull(checkpointStoreConsumer);
+    this.kafkaIntegrationConsumer = Objects.requireNonNull(kafkaIntegrationConsumer);
   }
 
   private DBOSExecutor executor(String caller) {
@@ -80,6 +84,21 @@ public class DBOSIntegration {
    */
   public void registerLifecycleListener(@NonNull DBOSLifecycleListener listener) {
     listenerConsumer.accept(listener);
+  }
+
+  /**
+   * Registers the Kafka integration of {@code dev.dbos:transact-enterprise}. At each launch DBOS
+   * asks it whether it has consumers; if it has, DBOS checks that Conductor reports the
+   * organization entitled to {@code messageQueueIntegration} (on DBOS Cloud, no check), then starts
+   * it. DBOS stops an active integration first at each shutdown. Called once per instance, before
+   * launch. When none is registered, DBOS uses the one {@link
+   * dev.dbos.transact.spi.EnterpriseProvider#createKafkaIntegration} builds, if any.
+   *
+   * @param integration the integration
+   * @throws IllegalStateException if one is already registered, or DBOS is launched
+   */
+  public void registerKafkaIntegration(@NonNull KafkaIntegration integration) {
+    kafkaIntegrationConsumer.accept(integration);
   }
 
   /**

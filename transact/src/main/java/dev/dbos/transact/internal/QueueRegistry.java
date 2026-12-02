@@ -3,7 +3,6 @@ package dev.dbos.transact.internal;
 import dev.dbos.transact.Constants;
 import dev.dbos.transact.workflow.Queue;
 
-import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.ConcurrentHashMap;
 
@@ -11,12 +10,9 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 // The pre-launch static registry itself, which DBOS.registerQueue(Queue) is the entry point to.
-// Both are deprecated for removal together; until then this class is the one place that still
-// builds a Queue by hand.
-@SuppressWarnings("removal")
+// Both are deprecated for removal together. DBOS's own queues are kept apart, by the executor.
 public class QueueRegistry {
   private final ConcurrentHashMap<String, Queue> registry = new ConcurrentHashMap<>();
-  private final Queue internalQueue = new Queue(Constants.DBOS_INTERNAL_QUEUE);
 
   private static final Logger logger = LoggerFactory.getLogger(QueueRegistry.class);
 
@@ -55,9 +51,6 @@ public class QueueRegistry {
   }
 
   public Queue get(String queueName) {
-    if (queueName.equals(Constants.DBOS_INTERNAL_QUEUE)) {
-      return internalQueue;
-    }
     return registry.get(queueName);
   }
 
@@ -66,8 +59,6 @@ public class QueueRegistry {
   }
 
   public List<Queue> getSnapshot() {
-    var queues = new ArrayList<>(registry.values());
-    queues.add(internalQueue);
-    return List.copyOf(queues);
+    return List.copyOf(registry.values());
   }
 }

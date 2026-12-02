@@ -13,6 +13,7 @@ import dev.dbos.transact.internal.StepCheckpointStore;
 import dev.dbos.transact.internal.Validation;
 import dev.dbos.transact.internal.WorkflowRegistry;
 import dev.dbos.transact.migrations.MigrationManager;
+import dev.dbos.transact.spi.KafkaIntegration;
 import dev.dbos.transact.spi.WorkflowRewind;
 import dev.dbos.transact.workflow.Debouncer;
 import dev.dbos.transact.workflow.ForkOptions;
@@ -69,6 +70,7 @@ public class DBOS implements AutoCloseable {
   private final QueueRegistry queueRegistry = new QueueRegistry();
   private final Set<DBOSLifecycleListener> lifecycleRegistry = ConcurrentHashMap.newKeySet();
   private final Set<StepCheckpointStore> stepCheckpointStores = ConcurrentHashMap.newKeySet();
+  private final AtomicReference<KafkaIntegration> kafkaIntegration = new AtomicReference<>();
   // Tests that inspect a finished workflow's transactional step checkpoints turn the deletion at
   // completion off. Kept here rather than on the executor so it survives a relaunch.
   private boolean keepCompletedStepCheckpoints = false;
@@ -100,7 +102,8 @@ public class DBOS implements AutoCloseable {
             this.workflowRegistry,
             dbosExecutor::get,
             this::registerLifecycleListener,
-            this::registerStepCheckpointStore);
+            this::registerStepCheckpointStore,
+            this::registerKafkaIntegration);
     // Register the built-in debouncer workflow directly (without a proxy). Debouncer no
     // longer starts it, but one an older SDK version enqueued can still be recovered here when the
     // application version is pinned across the upgrade.
@@ -163,6 +166,16 @@ public class DBOS implements AutoCloseable {
     }
 
     lifecycleRegistry.add(listener);
+  }
+
+  private void registerKafkaIntegration(@NonNull KafkaIntegration integration) {
+    Objects.requireNonNull(integration, "integration must not be null");
+    if (dbosExecutor.get() != null) {
+      throw new IllegalStateException("Cannot register a Kafka integration after DBOS is launched");
+    }
+    if (!kafkaIntegration.compareAndSet(null, integration)) {
+      throw new IllegalStateException("A Kafka integration is already registered");
+    }
   }
 
   /**
@@ -415,7 +428,8 @@ public class DBOS implements AutoCloseable {
               queueRegistry.getSnapshot(),
               Set.copyOf(stepCheckpointStores),
               keepCompletedStepCheckpoints,
-              alertHandler);
+              alertHandler,
+              kafkaIntegration.get());
         } catch (Throwable e) {
           // Left in place, the executor would make every later launch() return at once with
           // nothing running, and every other call fail on what it never started. Throwable, not

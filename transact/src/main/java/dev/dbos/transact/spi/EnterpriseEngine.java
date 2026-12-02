@@ -4,18 +4,21 @@ import dev.dbos.transact.AlertHandler;
 import dev.dbos.transact.workflow.ForkOptions;
 import dev.dbos.transact.workflow.ListWorkflowsInput;
 import dev.dbos.transact.workflow.Queue;
+import dev.dbos.transact.workflow.QueueOptions;
 import dev.dbos.transact.workflow.RewindOptions;
 import dev.dbos.transact.workflow.ScheduleStatus;
 import dev.dbos.transact.workflow.StepInfo;
 import dev.dbos.transact.workflow.VersionInfo;
 import dev.dbos.transact.workflow.WorkflowSchedule;
 import dev.dbos.transact.workflow.WorkflowStatus;
+import dev.dbos.transact.workflow.internal.WorkflowStatusInternal;
 
 import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 
 import org.jspecify.annotations.Nullable;
 
@@ -38,6 +41,9 @@ public interface EnterpriseEngine {
 
   /** This executor's ID. */
   String executorId();
+
+  /** The application ID, empty outside DBOS Cloud. */
+  String appId();
 
   /** The metadata this executor reports to Conductor, or {@code null} if none is configured. */
   @Nullable Map<String, Object> executorMetadata();
@@ -180,6 +186,15 @@ public interface EnterpriseEngine {
   Optional<Queue> findQueue(String name);
 
   /**
+   * Finds a queue as this process dequeues it: its own queues first, DBOS's internal queues and the
+   * application's in-memory queues, then the database's.
+   *
+   * @param name the queue's name
+   * @return the queue, if there is one by that name
+   */
+  Optional<Queue> findProcessQueue(String name);
+
+  /**
    * Lists queues.
    *
    * @param applicationNames the applications whose queues to list; {@code null} means all
@@ -320,4 +335,42 @@ public interface EnterpriseEngine {
       @Nullable String topic,
       Duration timeout,
       String ownerXid);
+
+  /**
+   * Registers a queue DBOS itself polls, in this process only: it is written to no table, and this
+   * process dequeues it whatever its {@code listenQueues} says. A name already registered returns
+   * that queue, whatever {@code options} says.
+   *
+   * @param name the queue's name
+   * @param options the queue's limits and polling interval
+   * @return the queue registered under {@code name}
+   * @throws IllegalStateException once queues have started
+   * @throws IllegalArgumentException if {@code options} are invalid, or an application queue has
+   *     the name
+   */
+  Queue registerInternalQueue(String name, QueueOptions options);
+
+  /**
+   * Encodes a registered workflow's arguments with the serialization it was registered with.
+   *
+   * @param workflowName the workflow's name
+   * @param className the workflow's class name
+   * @param instanceName the workflow's instance name, or {@code null} for the default instance
+   * @param args the arguments
+   * @return the encoded arguments and their format
+   * @throws dev.dbos.transact.exceptions.DBOSWorkflowFunctionNotFoundException if no such workflow
+   *     is registered
+   * @throws IllegalArgumentException if the arguments cannot be encoded
+   */
+  EncodedWorkflowInput encodeWorkflowInput(
+      String workflowName, String className, @Nullable String instanceName, Object[] args);
+
+  /**
+   * Inserts ENQUEUED workflows in one transaction, skipping IDs that already exist. Rows with a
+   * partition key are stamped in increasing order per queue and key. Not retried.
+   *
+   * @param statuses the workflows, each with a queue, and none with a delay or a deduplication ID
+   * @return the IDs inserted
+   */
+  Set<String> enqueueWorkflows(List<WorkflowStatusInternal> statuses);
 }

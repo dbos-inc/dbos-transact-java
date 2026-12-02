@@ -55,6 +55,10 @@ public final class Entitlements {
   public static final Feature SUSPEND_WORKFLOWS =
       new Feature("suspendWorkflows", "Suspending workflows on recv and sleep");
 
+  /** Kafka consumers: workflows started from the messages of Kafka topics. */
+  public static final Feature MESSAGE_QUEUE_INTEGRATION =
+      new Feature("messageQueueIntegration", "Consuming Kafka topics");
+
   static final String ENTITLEMENTS_PATH = "/v2/entitlements";
   static final Duration TIMEOUT = Duration.ofSeconds(10);
   static final String HOSTED_CONDUCTOR_URL = "wss://cloud.dbos.dev/conductor/v1alpha1";

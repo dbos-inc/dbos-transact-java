@@ -34,6 +34,14 @@ public class DBOSExecutorTestAccess {
     return exec.conductorOptions();
   }
 
+  public static Object adminServer(DBOSExecutor exec) {
+    return exec.adminServer();
+  }
+
+  public static Object conductor(DBOSExecutor exec) {
+    return exec.conductor();
+  }
+
   public static EnterpriseProvider getEnterpriseProvider(DBOSExecutor exec) {
     return exec.enterpriseProvider();
   }
