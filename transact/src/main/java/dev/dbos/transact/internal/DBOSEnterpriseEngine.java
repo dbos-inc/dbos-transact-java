@@ -3,6 +3,7 @@ package dev.dbos.transact.internal;
 import dev.dbos.transact.AlertHandler;
 import dev.dbos.transact.database.SystemDatabase;
 import dev.dbos.transact.execution.DBOSExecutor;
+import dev.dbos.transact.spi.EncodedWorkflowInput;
 import dev.dbos.transact.spi.EnterpriseEngine;
 import dev.dbos.transact.spi.EnterpriseSystemDatabase;
 import dev.dbos.transact.spi.RecordedRecv;
@@ -17,12 +18,14 @@ import dev.dbos.transact.workflow.StepInfo;
 import dev.dbos.transact.workflow.VersionInfo;
 import dev.dbos.transact.workflow.WorkflowSchedule;
 import dev.dbos.transact.workflow.WorkflowStatus;
+import dev.dbos.transact.workflow.internal.WorkflowStatusInternal;
 
 import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 
 import org.jspecify.annotations.Nullable;
 
@@ -53,6 +56,11 @@ public final class DBOSEnterpriseEngine implements EnterpriseEngine {
   @Override
   public String executorId() {
     return executor.executorId();
+  }
+
+  @Override
+  public String appId() {
+    return executor.appId();
   }
 
   @Override
@@ -214,5 +222,16 @@ public final class DBOSEnterpriseEngine implements EnterpriseEngine {
       Duration timeout,
       String ownerXid) {
     return systemDatabase.recv(workflowId, stepId, timeoutStepId, topic, timeout, ownerXid);
+  }
+
+  @Override
+  public EncodedWorkflowInput encodeWorkflowInput(
+      String workflowName, String className, @Nullable String instanceName, Object[] args) {
+    return executor.encodeWorkflowInput(workflowName, className, instanceName, args);
+  }
+
+  @Override
+  public Set<String> enqueueWorkflows(List<WorkflowStatusInternal> statuses) {
+    return systemDatabase.enqueueWorkflows(statuses);
   }
 }

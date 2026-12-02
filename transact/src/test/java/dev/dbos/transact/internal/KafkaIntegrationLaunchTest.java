@@ -1,5 +1,6 @@
 package dev.dbos.transact.internal;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
@@ -10,22 +11,65 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import dev.dbos.transact.DBOS;
 import dev.dbos.transact.DBOSTestAccess;
 import dev.dbos.transact.config.DBOSConfig;
+import dev.dbos.transact.exceptions.DBOSWorkflowFunctionNotFoundException;
 import dev.dbos.transact.execution.DBOSExecutorTestAccess;
 import dev.dbos.transact.execution.DBOSLifecycleListener;
+import dev.dbos.transact.json.DBOSJavaSerializer;
+import dev.dbos.transact.json.DBOSPortableSerializer;
+import dev.dbos.transact.json.SerializationUtil;
 import dev.dbos.transact.spi.EnterpriseEngine;
 import dev.dbos.transact.spi.KafkaIntegration;
 import dev.dbos.transact.utils.PgContainer;
+import dev.dbos.transact.workflow.SerializationStrategy;
+import dev.dbos.transact.workflow.Workflow;
 
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
 
 import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.AutoClose;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.parallel.ResourceLock;
+
+interface KafkaTarget {
+  String consume(String topic, int partition, String value);
+}
+
+class KafkaTargetImpl implements KafkaTarget {
+  final List<String> seen = Collections.synchronizedList(new ArrayList<>());
+  final AtomicInteger running = new AtomicInteger();
+  final AtomicInteger maxRunning = new AtomicInteger();
+
+  @Workflow
+  @Override
+  public String consume(String topic, int partition, String value) {
+    maxRunning.accumulateAndGet(running.incrementAndGet(), Math::max);
+    try {
+      Thread.sleep(20);
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+    }
+    seen.add(value);
+    running.decrementAndGet();
+    return topic + "/" + partition + "/" + value;
+  }
+}
+
+interface PortableTarget {
+  String consume(String value);
+}
+
+class PortableTargetImpl implements PortableTarget {
+  @Workflow(serializationStrategy = SerializationStrategy.PORTABLE)
+  @Override
+  public String consume(String value) {
+    return value;
+  }
+}
 
 /**
  * The core side of Kafka consumers: the integration registered on an instance is asked at every
@@ -261,6 +305,58 @@ public class KafkaIntegrationLaunchTest {
         dbos.launch();
         assertEquals(List.of("start", "stop", "start"), kafka.events);
       }
+    }
+  }
+
+  @Test
+  void theEngineEncodesWithTheRegisteredSerialization() throws Exception {
+    try (var dbos = new DBOS(pgContainer.dbosConfig())) {
+      dbos.registerProxy(KafkaTarget.class, new KafkaTargetImpl());
+      dbos.registerProxy(PortableTarget.class, new PortableTargetImpl());
+      dbos.registerProxy(KafkaTarget.class, new KafkaTargetImpl(), "named");
+      dbos.launch();
+      var engine =
+          new DBOSEnterpriseEngine(
+              DBOSTestAccess.getDbosExecutor(dbos), DBOSTestAccess.getSystemDatabase(dbos));
+      var className = KafkaTargetImpl.class.getName();
+
+      Object[] args = {"topic", 3, "value"};
+      var encoded = engine.encodeWorkflowInput("consume", className, null, args);
+      assertEquals(DBOSJavaSerializer.NAME, encoded.serialization());
+      assertArrayEquals(
+          args,
+          SerializationUtil.deserializePositionalArgs(
+              encoded.input(), encoded.serialization(), null));
+
+      var named = engine.encodeWorkflowInput("consume", className, "named", args);
+      assertEquals(encoded, named);
+
+      var portable =
+          engine.encodeWorkflowInput(
+              "consume", PortableTargetImpl.class.getName(), null, new Object[] {"v"});
+      assertEquals(DBOSPortableSerializer.NAME, portable.serialization());
+
+      assertThrows(
+          DBOSWorkflowFunctionNotFoundException.class,
+          () -> engine.encodeWorkflowInput("consume", className, "unknown", args));
+      assertThrows(
+          DBOSWorkflowFunctionNotFoundException.class,
+          () -> engine.encodeWorkflowInput("missing", className, null, args));
+
+      var unencodable =
+          assertThrows(
+              IllegalArgumentException.class,
+              () ->
+                  engine.encodeWorkflowInput(
+                      "consume", className, null, new Object[] {"t", 0, new Unencodable()}));
+      assertTrue(unencodable.getMessage().contains("Cannot encode"), unencodable.getMessage());
+    }
+  }
+
+  /** A value the default serializer cannot write: reading its property throws. */
+  static final class Unencodable {
+    public String getValue() {
+      throw new UnsupportedOperationException("unreadable");
     }
   }
 }

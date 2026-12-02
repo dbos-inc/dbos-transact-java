@@ -10,12 +10,14 @@ import dev.dbos.transact.workflow.StepInfo;
 import dev.dbos.transact.workflow.VersionInfo;
 import dev.dbos.transact.workflow.WorkflowSchedule;
 import dev.dbos.transact.workflow.WorkflowStatus;
+import dev.dbos.transact.workflow.internal.WorkflowStatusInternal;
 
 import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 
 import org.jspecify.annotations.Nullable;
 
@@ -38,6 +40,9 @@ public interface EnterpriseEngine {
 
   /** This executor's ID. */
   String executorId();
+
+  /** The application ID, empty outside DBOS Cloud. */
+  String appId();
 
   /** The metadata this executor reports to Conductor, or {@code null} if none is configured. */
   @Nullable Map<String, Object> executorMetadata();
@@ -320,4 +325,28 @@ public interface EnterpriseEngine {
       @Nullable String topic,
       Duration timeout,
       String ownerXid);
+
+  /**
+   * Encodes a registered workflow's arguments with the serialization it was registered with.
+   *
+   * @param workflowName the workflow's name
+   * @param className the workflow's class name
+   * @param instanceName the workflow's instance name, or {@code null} for the default instance
+   * @param args the arguments
+   * @return the encoded arguments and their format
+   * @throws dev.dbos.transact.exceptions.DBOSWorkflowFunctionNotFoundException if no such workflow
+   *     is registered
+   * @throws IllegalArgumentException if the arguments cannot be encoded
+   */
+  EncodedWorkflowInput encodeWorkflowInput(
+      String workflowName, String className, @Nullable String instanceName, Object[] args);
+
+  /**
+   * Inserts ENQUEUED workflows in one transaction, skipping IDs that already exist. Rows with a
+   * partition key are stamped in increasing order per queue and key. Not retried.
+   *
+   * @param statuses the workflows, each with a queue, and none with a delay or a deduplication ID
+   * @return the IDs inserted
+   */
+  Set<String> enqueueWorkflows(List<WorkflowStatusInternal> statuses);
 }

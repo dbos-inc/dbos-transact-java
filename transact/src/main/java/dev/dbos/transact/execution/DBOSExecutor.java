@@ -43,6 +43,7 @@ import dev.dbos.transact.internal.WorkflowRegistry;
 import dev.dbos.transact.json.DBOSSerializer;
 import dev.dbos.transact.json.JsonUtility;
 import dev.dbos.transact.json.SerializationUtil;
+import dev.dbos.transact.spi.EncodedWorkflowInput;
 import dev.dbos.transact.spi.EnterpriseEngine;
 import dev.dbos.transact.spi.EnterpriseProvider;
 import dev.dbos.transact.spi.KafkaIntegration;
@@ -989,6 +990,31 @@ public class DBOSExecutor implements AutoCloseable {
 
   public Optional<Queue> findStaticQueue(String queueName) {
     return Optional.ofNullable(this.queueMap.get(queueName));
+  }
+
+  /** See {@link EnterpriseEngine#encodeWorkflowInput}. */
+  public EncodedWorkflowInput encodeWorkflowInput(
+      String workflowName, String className, @Nullable String instanceName, Object[] args) {
+    var fqName = RegisteredWorkflow.fullyQualifiedName(workflowName, className, instanceName);
+    var workflow = workflowMap.get(fqName);
+    if (workflow == null) {
+      throw new DBOSWorkflowFunctionNotFoundException(null, workflowName, className, instanceName);
+    }
+    var strategy = workflow.serializationStrategy();
+    try {
+      var encoded =
+          SerializationUtil.serializeArgs(
+              Objects.requireNonNullElseGet(args, () -> new Object[0]),
+              null,
+              strategy != null ? strategy.formatName() : null,
+              systemDatabase.serializer());
+      return new EncodedWorkflowInput(encoded.serializedValue(), encoded.serialization());
+    } catch (RuntimeException e) {
+      throw new IllegalArgumentException(
+          "Cannot encode the input of workflow %s: %s"
+              .formatted(fqName, SerializationUtil.describeError(e)),
+          e);
+    }
   }
 
   public void registerDynamicQueue(
