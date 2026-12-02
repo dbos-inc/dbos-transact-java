@@ -4,6 +4,7 @@ import dev.dbos.transact.AlertHandler;
 import dev.dbos.transact.workflow.ForkOptions;
 import dev.dbos.transact.workflow.ListWorkflowsInput;
 import dev.dbos.transact.workflow.Queue;
+import dev.dbos.transact.workflow.QueueOptions;
 import dev.dbos.transact.workflow.RewindOptions;
 import dev.dbos.transact.workflow.ScheduleStatus;
 import dev.dbos.transact.workflow.StepInfo;
@@ -185,6 +186,15 @@ public interface EnterpriseEngine {
   Optional<Queue> findQueue(String name);
 
   /**
+   * Finds a queue as this process dequeues it: its own queues first, DBOS's internal queues and the
+   * application's in-memory queues, then the database's.
+   *
+   * @param name the queue's name
+   * @return the queue, if there is one by that name
+   */
+  Optional<Queue> findProcessQueue(String name);
+
+  /**
    * Lists queues.
    *
    * @param applicationNames the applications whose queues to list; {@code null} means all
@@ -325,6 +335,20 @@ public interface EnterpriseEngine {
       @Nullable String topic,
       Duration timeout,
       String ownerXid);
+
+  /**
+   * Registers a queue DBOS itself polls, in this process only: it is written to no table, and this
+   * process dequeues it whatever its {@code listenQueues} says. A name already registered returns
+   * that queue, whatever {@code options} says.
+   *
+   * @param name the queue's name
+   * @param options the queue's limits and polling interval
+   * @return the queue registered under {@code name}
+   * @throws IllegalStateException once queues have started
+   * @throws IllegalArgumentException if {@code options} are invalid, or an application queue has
+   *     the name
+   */
+  Queue registerInternalQueue(String name, QueueOptions options);
 
   /**
    * Encodes a registered workflow's arguments with the serialization it was registered with.

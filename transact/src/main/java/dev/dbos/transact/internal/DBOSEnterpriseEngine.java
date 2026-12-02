@@ -12,6 +12,7 @@ import dev.dbos.transact.spi.WorkflowRewind;
 import dev.dbos.transact.workflow.ForkOptions;
 import dev.dbos.transact.workflow.ListWorkflowsInput;
 import dev.dbos.transact.workflow.Queue;
+import dev.dbos.transact.workflow.QueueOptions;
 import dev.dbos.transact.workflow.RewindOptions;
 import dev.dbos.transact.workflow.ScheduleStatus;
 import dev.dbos.transact.workflow.StepInfo;
@@ -138,6 +139,11 @@ public final class DBOSEnterpriseEngine implements EnterpriseEngine {
   }
 
   @Override
+  public Optional<Queue> findProcessQueue(String name) {
+    return executor.findStaticQueue(name).or(() -> systemDatabase.findQueue(name));
+  }
+
+  @Override
   public List<Queue> listQueues(@Nullable List<String> applicationNames) {
     return systemDatabase.listQueues(applicationNames);
   }
@@ -222,6 +228,11 @@ public final class DBOSEnterpriseEngine implements EnterpriseEngine {
       Duration timeout,
       String ownerXid) {
     return systemDatabase.recv(workflowId, stepId, timeoutStepId, topic, timeout, ownerXid);
+  }
+
+  @Override
+  public Queue registerInternalQueue(String name, QueueOptions options) {
+    return executor.registerInternalQueue(name, options);
   }
 
   @Override

@@ -1502,7 +1502,7 @@ public class QueuesDAO {
 
   // Reads the deprecated partitionQueue option verbatim.
   @SuppressWarnings("removal")
-  private static Queue queueFromOptions(String name, QueueOptions options) {
+  public static Queue queueFromOptions(String name, QueueOptions options) {
     Integer concurrencyVal = options.concurrency().isPresent() ? options.concurrency().get() : null;
     Integer workerConcurrencyVal =
         options.workerConcurrency().isPresent() ? options.workerConcurrency().get() : null;

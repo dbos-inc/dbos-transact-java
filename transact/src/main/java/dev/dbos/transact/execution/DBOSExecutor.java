@@ -207,6 +207,7 @@ public class DBOSExecutor implements AutoCloseable {
   private @Nullable EnterpriseProvider enterpriseProvider;
   private @Nullable SuspendBackend suspendBackend;
   private @Nullable KafkaIntegration kafkaIntegration;
+  private final InternalQueues internalQueues = new InternalQueues();
   private final AtomicBoolean suspendPassRunning = new AtomicBoolean();
   private ConductorConnection conductor;
   private ExecutorService executorService;
@@ -412,7 +413,7 @@ public class DBOSExecutor implements AutoCloseable {
       }
 
       queueService = new QueueService(this, systemDatabase);
-      queueService.start(queueMap.values(), config.listenQueues());
+      queueService.start(queueMap.values(), internalQueues.close(), config.listenQueues());
 
       if (suspendBackend != null) {
         // Handed to the executor service, as the identity refresh is: the pass waits for a pool
@@ -984,12 +985,28 @@ public class DBOSExecutor implements AutoCloseable {
         .or(() -> systemDatabase.findQueue(queueName));
   }
 
+  /** The application's in-memory queues, then DBOS's own. */
   public Collection<Queue> getStaticQueues() {
-    return this.queueMap.values();
+    var queues = new ArrayList<>(this.queueMap.values());
+    queues.addAll(internalQueues.all());
+    return queues;
   }
 
   public Optional<Queue> findStaticQueue(String queueName) {
-    return Optional.ofNullable(this.queueMap.get(queueName));
+    return Optional.ofNullable(this.queueMap.get(queueName))
+        .or(() -> internalQueues.find(queueName));
+  }
+
+  /**
+   * Registers a queue DBOS itself polls, or returns the one already registered under {@code name}.
+   * See {@link EnterpriseEngine#registerInternalQueue}.
+   */
+  public Queue registerInternalQueue(String name, QueueOptions options) {
+    if (queueMap.containsKey(name)) {
+      throw new IllegalArgumentException(
+          "Cannot register internal queue %s: an application queue has the name".formatted(name));
+    }
+    return internalQueues.register(name, options);
   }
 
   /** See {@link EnterpriseEngine#encodeWorkflowInput}. */

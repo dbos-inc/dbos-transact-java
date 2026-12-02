@@ -1,6 +1,5 @@
 package dev.dbos.transact.execution;
 
-import dev.dbos.transact.Constants;
 import dev.dbos.transact.database.DequeueResult;
 import dev.dbos.transact.database.DequeueResult.StopReason;
 import dev.dbos.transact.database.SystemDatabase;
@@ -59,6 +58,7 @@ public class QueueService implements AutoCloseable {
   private final SystemDatabase systemDatabase;
   private final DBOSExecutor dbosExecutor;
   private Set<String> listenQueues;
+  private Set<String> internalQueues = Set.of();
   private double speedup = 1.0;
 
   public QueueService(DBOSExecutor dbosExecutor, SystemDatabase systemDatabase) {
@@ -125,18 +125,31 @@ public class QueueService implements AutoCloseable {
     passesInFlight.decrementAndGet();
   }
 
-  public void start(Collection<Queue> staticQueues, Set<String> listenQueues) {
+  /**
+   * Starts polling.
+   *
+   * @param staticQueues the application's in-memory queues
+   * @param internalQueues DBOS's own queues, polled whatever {@code listenQueues} says
+   * @param listenQueues the queues to poll; empty for all
+   */
+  public void start(
+      Collection<Queue> staticQueues, Collection<Queue> internalQueues, Set<String> listenQueues) {
     if (this.execServiceRef.get() == null) {
       var procCount = Runtime.getRuntime().availableProcessors();
       var scheduler = Executors.newScheduledThreadPool(procCount);
       if (this.execServiceRef.compareAndSet(null, scheduler)) {
         this.listenQueues = listenQueues;
+        this.internalQueues =
+            internalQueues.stream().map(Queue::name).collect(Collectors.toUnmodifiableSet());
         scheduler.scheduleAtFixedRate(this::transitionDelayedWorkflows, 1, 1, TimeUnit.SECONDS);
         scheduler.scheduleWithFixedDelay(
             this::cancelTimedOutWorkflows, 0, TIMEOUT_SWEEP_INTERVAL_MS, TimeUnit.MILLISECONDS);
         scheduler.scheduleAtFixedRate(
             this::pollDynamicQueues, 0, DB_QUEUE_SUPERVISOR_INTERVAL_SEC, TimeUnit.SECONDS);
         for (var queue : staticQueues) {
+          startQueueListenerIfNeeded(queue, false);
+        }
+        for (var queue : internalQueues) {
           startQueueListenerIfNeeded(queue, false);
         }
       }
@@ -161,7 +174,7 @@ public class QueueService implements AutoCloseable {
   }
 
   private boolean isListening(String queueName) {
-    return queueName.equals(Constants.DBOS_INTERNAL_QUEUE)
+    return internalQueues.contains(queueName)
         || listenQueues.isEmpty()
         || listenQueues.contains(queueName);
   }
