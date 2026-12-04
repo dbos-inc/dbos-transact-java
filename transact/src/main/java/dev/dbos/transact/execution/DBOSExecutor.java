@@ -1301,7 +1301,8 @@ public class DBOSExecutor implements AutoCloseable {
     this.runDbosFunctionAsStep(
         () -> {
           logger.info("Updating attributes of workflow: {}", workflowId);
-          systemDatabase.updateWorkflowAttributes(workflowId, attributes);
+          systemDatabase.updateWorkflowAttributes(
+              List.of(workflowId), attributes, false, List.of());
           return null; // void
         },
         "DBOS.updateWorkflowAttributes",

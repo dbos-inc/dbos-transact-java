@@ -18,6 +18,8 @@ interface AttributesService {
   int queuedWorkflow(int x);
 
   void selfUpdateWorkflow(Map<String, Object> attributes);
+
+  void updateOtherWorkflow(String workflowId, Map<String, Object> attributes);
 }
 
 class AttributesServiceImpl implements AttributesService {
@@ -64,5 +66,11 @@ class AttributesServiceImpl implements AttributesService {
   @Workflow
   public void selfUpdateWorkflow(Map<String, Object> attributes) {
     dbos.updateWorkflowAttributes(DBOSContext.workflowId(), attributes);
+  }
+
+  @Override
+  @Workflow
+  public void updateOtherWorkflow(String workflowId, Map<String, Object> attributes) {
+    dbos.updateWorkflowAttributes(workflowId, attributes);
   }
 }

@@ -1610,10 +1610,12 @@ public class DBOSClient implements AutoCloseable {
    * @param workflowId ID of the workflow whose attributes to update; must not be null
    * @param attributes the new JSON-serializable attributes, or null/empty map to clear all
    *     attributes
+   * @throws dev.dbos.transact.exceptions.DBOSNonExistentWorkflowException if the workflow does not
+   *     exist
    */
   public void updateWorkflowAttributes(
       @NonNull String workflowId, @Nullable Map<String, Object> attributes) {
-    systemDatabase.updateWorkflowAttributes(workflowId, attributes);
+    systemDatabase.updateWorkflowAttributes(List.of(workflowId), attributes, false, List.of());
   }
 
   /**

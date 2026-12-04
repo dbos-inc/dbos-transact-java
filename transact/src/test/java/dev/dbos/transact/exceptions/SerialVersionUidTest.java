@@ -78,6 +78,8 @@ public class SerialVersionUidTest {
           Map.entry(
               "dev.dbos.transact.exceptions.DBOSNonExistentWorkflowException",
               -8193459193556191687L),
+          // Unreleased.
+          Map.entry("dev.dbos.transact.exceptions.DBOSNonExistentWorkflowsException", 1L),
           Map.entry(
               "dev.dbos.transact.exceptions.DBOSQueueDuplicatedException", 4474367735597919503L),
           Map.entry(

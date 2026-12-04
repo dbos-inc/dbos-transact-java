@@ -1210,6 +1210,8 @@ public class DBOS implements AutoCloseable {
    * @param attributes the new JSON-serializable attributes, or null/empty map to clear all
    *     attributes
    * @throws IllegalStateException if called before DBOS is launched
+   * @throws dev.dbos.transact.exceptions.DBOSNonExistentWorkflowException if the workflow does not
+   *     exist
    */
   public void updateWorkflowAttributes(
       @NonNull String workflowId, @Nullable Map<String, Object> attributes) {

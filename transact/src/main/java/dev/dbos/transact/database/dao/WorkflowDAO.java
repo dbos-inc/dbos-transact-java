@@ -15,6 +15,7 @@ import dev.dbos.transact.exceptions.DBOSAwaitedWorkflowCancelledException;
 import dev.dbos.transact.exceptions.DBOSConflictingWorkflowException;
 import dev.dbos.transact.exceptions.DBOSMaxRecoveryAttemptsExceededException;
 import dev.dbos.transact.exceptions.DBOSNonExistentWorkflowException;
+import dev.dbos.transact.exceptions.DBOSNonExistentWorkflowsException;
 import dev.dbos.transact.exceptions.DBOSQueueDuplicatedException;
 import dev.dbos.transact.exceptions.DBOSWorkflowCancelledException;
 import dev.dbos.transact.exceptions.DBOSWorkflowExecutionConflictException;
@@ -1335,24 +1336,72 @@ public class WorkflowDAO {
     return (attributes != null && !attributes.isEmpty()) ? JsonUtility.toJson(attributes) : null;
   }
 
+  /**
+   * Updates the attributes of workflows, each listed once, in one statement. Fails, writing
+   * nothing, if any of them does not exist.
+   */
   public static void updateWorkflowAttributes(
-      DbContext ctx, String workflowId, Map<String, Object> attributes) throws SQLException {
-    Objects.requireNonNull(workflowId, "workflowId must not be null");
+      DbContext ctx,
+      List<String> workflowIds,
+      @Nullable Map<String, Object> attributes,
+      boolean merge,
+      List<String> remove)
+      throws SQLException {
+    if (workflowIds.isEmpty()) {
+      return;
+    }
 
-    var attributesJson = attributesToJson(attributes);
+    var value =
+        merge
+            ? "(CASE WHEN jsonb_typeof(attributes) = 'object' THEN attributes ELSE '{}'::jsonb END"
+                + " || ?::jsonb) - ?::text[]"
+            : "?::jsonb";
     var sql =
         """
           UPDATE "%1$s".workflow_status
-             SET attributes = ?::jsonb,
+             SET attributes = %3$s,
                  updated_at = %2$s
-           WHERE workflow_uuid = ?
+           WHERE workflow_uuid = ANY(?)
+          RETURNING workflow_uuid
         """
-            .formatted(ctx.schema(), SystemDatabase.NOW_EPOCH_MS);
-    try (var conn = ctx.getConnection();
-        var stmt = conn.prepareStatement(sql)) {
-      stmt.setString(1, attributesJson);
-      stmt.setString(2, workflowId);
-      stmt.executeUpdate();
+            .formatted(ctx.schema(), SystemDatabase.NOW_EPOCH_MS, value);
+    try (var txConn = ctx.getConnection()) {
+      SqlTransaction.run(
+          txConn,
+          conn -> {
+            var updated = new HashSet<String>();
+            var idArray = conn.createArrayOf("text", workflowIds.toArray(String[]::new));
+            try {
+              var removeArray =
+                  merge ? conn.createArrayOf("text", remove.toArray(String[]::new)) : null;
+              try (var stmt = conn.prepareStatement(sql)) {
+                var index = 1;
+                if (merge) {
+                  stmt.setString(index++, JsonUtility.toJson(Objects.requireNonNull(attributes)));
+                  stmt.setArray(index++, removeArray);
+                } else {
+                  stmt.setString(index++, attributesToJson(attributes));
+                }
+                stmt.setArray(index, idArray);
+                try (var rs = stmt.executeQuery()) {
+                  while (rs.next()) {
+                    updated.add(rs.getString(1));
+                  }
+                }
+              } finally {
+                if (removeArray != null) {
+                  removeArray.free();
+                }
+              }
+            } finally {
+              idArray.free();
+            }
+            var missing = workflowIds.stream().filter(id -> !updated.contains(id)).toList();
+            if (!missing.isEmpty()) {
+              // Rolls back the update of the others.
+              throw new DBOSNonExistentWorkflowsException(missing);
+            }
+          });
     }
   }
 
