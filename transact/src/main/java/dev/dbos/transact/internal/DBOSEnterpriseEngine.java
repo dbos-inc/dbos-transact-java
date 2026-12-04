@@ -106,6 +106,15 @@ public final class DBOSEnterpriseEngine implements EnterpriseEngine {
   }
 
   @Override
+  public void updateWorkflowAttributes(
+      List<String> workflowIds,
+      @Nullable Map<String, Object> attributes,
+      boolean merge,
+      List<String> remove) {
+    systemDatabase.updateWorkflowAttributes(workflowIds, attributes, merge, remove);
+  }
+
+  @Override
   public List<WorkflowStatus> listWorkflows(ListWorkflowsInput input) {
     return systemDatabase.listWorkflows(input);
   }

@@ -141,6 +141,32 @@ public interface EnterpriseEngine {
   void checkRewindable(List<String> workflowIds);
 
   /**
+   * Updates the attributes of workflows in one statement: all of them are updated, or, if any does
+   * not exist, none is. A workflow listed more than once is updated once.
+   *
+   * <p>Without {@code merge}, replaces each workflow's attributes; null or an empty map clears
+   * them. With {@code merge}, writes the given top-level keys (a nested value is replaced, not
+   * merged) and then deletes the {@code remove} keys, keeping every other key. Existing attributes
+   * that are absent or not a JSON object count as empty, a null value is stored as JSON null, and
+   * removing the last key leaves an empty map.
+   *
+   * @param workflowIds the workflows to update
+   * @param attributes the JSON-serializable attributes to write; not null when merging
+   * @param merge whether to merge into the existing attributes rather than replace them
+   * @param remove the keys to delete; must be empty unless merging
+   * @throws dev.dbos.transact.exceptions.DBOSNonExistentWorkflowsException if a workflow does not
+   *     exist; its {@code missingWorkflowIds()} names every missing workflow
+   * @throws IllegalArgumentException if the attributes are not JSON-serializable, {@code merge} is
+   *     given null attributes, {@code remove} is given without {@code merge}, or a key is both set
+   *     and removed
+   */
+  void updateWorkflowAttributes(
+      List<String> workflowIds,
+      @Nullable Map<String, Object> attributes,
+      boolean merge,
+      List<String> remove);
+
+  /**
    * Lists workflows.
    *
    * @param input the filters

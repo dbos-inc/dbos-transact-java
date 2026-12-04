@@ -1752,9 +1752,34 @@ public class SystemDatabase implements AutoCloseable {
     dbRetry(() -> WorkflowDAO.resumeWorkflows(ctx, workflowIds, queueName, queuePartitionKey));
   }
 
-  public void updateWorkflowAttributes(String workflowId, Map<String, Object> attributes) {
+  /**
+   * Updates the attributes of workflows, all or nothing in one transaction, as {@link
+   * dev.dbos.transact.spi.EnterpriseEngine#updateWorkflowAttributes} describes.
+   */
+  public void updateWorkflowAttributes(
+      List<String> workflowIds,
+      @Nullable Map<String, Object> attributes,
+      boolean merge,
+      List<String> remove) {
     var validated = Validation.validateAttributes(attributes);
-    dbRetry(() -> WorkflowDAO.updateWorkflowAttributes(ctx, workflowId, validated));
+    if (merge && validated == null) {
+      throw new IllegalArgumentException("Cannot merge null into workflow attributes");
+    }
+    if (!merge && !remove.isEmpty()) {
+      throw new IllegalArgumentException("Removing attribute keys requires merge");
+    }
+    var conflicting =
+        remove.stream().filter(key -> validated != null && validated.containsKey(key)).toList();
+    if (!conflicting.isEmpty()) {
+      throw new IllegalArgumentException("Attribute keys both set and removed: " + conflicting);
+    }
+    var ids = List.copyOf(new LinkedHashSet<>(workflowIds));
+    var keys = List.copyOf(remove);
+    // It locks every listed row, so it can deadlock with another multi-row write. Replaying it is
+    // safe: the same update applied again leaves the same attributes.
+    dbRetryIncludingSerializationError(
+        "updateWorkflowAttributes",
+        () -> WorkflowDAO.updateWorkflowAttributes(ctx, ids, validated, merge, keys));
   }
 
   public void deleteWorkflows(List<String> workflowIds, boolean deleteChildren) {

@@ -1,6 +1,7 @@
 package dev.dbos.transact.workflow;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
@@ -11,10 +12,13 @@ import dev.dbos.transact.EnqueueOptions;
 import dev.dbos.transact.StartWorkflowOptions;
 import dev.dbos.transact.config.DBOSConfig;
 import dev.dbos.transact.context.WorkflowOptions;
+import dev.dbos.transact.exceptions.DBOSNonExistentWorkflowException;
+import dev.dbos.transact.exceptions.DBOSNonExistentWorkflowsException;
 import dev.dbos.transact.utils.PgContainer;
 
 import java.util.HashMap;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
@@ -329,6 +333,39 @@ public class WorkflowAttributesTest {
     } finally {
       qs.unpause();
     }
+  }
+
+  @Test
+  public void updateWorkflowAttributesOfMissingWorkflow() throws Exception {
+    var missing = UUID.randomUUID().toString();
+    var thrown =
+        assertThrows(
+            DBOSNonExistentWorkflowException.class,
+            () -> dbos.updateWorkflowAttributes(missing, Map.of("a", 1)));
+    assertEquals(missing, thrown.workflowId());
+
+    try (DBOSClient cl = pgContainer.dbosClient()) {
+      assertThrows(
+          DBOSNonExistentWorkflowException.class,
+          () -> cl.updateWorkflowAttributes(missing, Map.of("a", 1)));
+    }
+  }
+
+  @Test
+  public void updateWorkflowAttributesOfMissingWorkflowInWorkflow() throws Exception {
+    // From a workflow the refusal is recorded as the step's error, and the workflow fails with it.
+    var missing = UUID.randomUUID().toString();
+    var handle = dbos.startWorkflow(() -> proxy.updateOtherWorkflow(missing, Map.of("a", 1)));
+    var thrown = assertThrows(DBOSNonExistentWorkflowException.class, handle::getResult);
+    assertEquals(missing, thrown.workflowId());
+    var steps = dbos.listWorkflowSteps(handle.workflowId());
+    assertEquals(
+        List.of("DBOS.updateWorkflowAttributes"),
+        steps.stream().map(StepInfo::functionName).toList());
+    // The recorded error reads back as its own class, with the missing IDs as data.
+    var recorded =
+        assertInstanceOf(DBOSNonExistentWorkflowsException.class, steps.get(0).error().throwable());
+    assertEquals(List.of(missing), recorded.missingWorkflowIds());
   }
 
   @Test
