@@ -13,6 +13,7 @@ import dev.dbos.transact.internal.StepCheckpointStore;
 import dev.dbos.transact.internal.Validation;
 import dev.dbos.transact.internal.WorkflowRegistry;
 import dev.dbos.transact.migrations.MigrationManager;
+import dev.dbos.transact.spi.WorkflowRewind;
 import dev.dbos.transact.workflow.Debouncer;
 import dev.dbos.transact.workflow.ForkOptions;
 import dev.dbos.transact.workflow.ListWorkflowsInput;
@@ -229,6 +230,13 @@ public class DBOS implements AutoCloseable {
    * Update the configuration of a database-backed dynamic queue. Must be called after launch. Only
    * fields that are present in {@code options} are written; absent fields are left unchanged.
    *
+   * <p>Setting {@code concurrency} or {@code workerConcurrency} to 0 pauses the queue: nothing more
+   * is dequeued from it until the limit is raised again. A narrower limit may not exceed a wider
+   * one, and the per-partition concurrency limits must be at least 1, so {@code workerConcurrency}
+   * can be 0 unless {@code partitionWorkerConcurrency} is set, and {@code concurrency} can be 0
+   * only if {@code workerConcurrency} is 0 or unset and neither per-partition concurrency limit is
+   * set.
+   *
    * @param name Queue name
    * @param options Fields to update
    */
@@ -375,7 +383,13 @@ public class DBOS implements AutoCloseable {
     stepCheckpointStores.add(store);
   }
 
-  /** Launch DBOS, and start recovery. */
+  /**
+   * Launch DBOS, and start recovery.
+   *
+   * <p>If launch throws, for example because migrations are off and the system database is missing
+   * a migration, whatever it started is shut down and this instance is left as if launch had never
+   * been called, so a later {@code launch()} tries again from the start.
+   */
   public void launch() {
     logger.info("Launching DBOS v{}", DBOS.version());
 
@@ -383,24 +397,41 @@ public class DBOS implements AutoCloseable {
       var executor = new DBOSExecutor(config);
 
       if (dbosExecutor.compareAndSet(null, executor)) {
-        if (config.migrate()) {
-          MigrationManager.runMigrations(config);
-        } else {
-          // The deployment owns the schema, but it must have every migration this SDK defines.
-          MigrationManager.validateSysDbVersion(config);
-        }
+        try {
+          if (config.migrate()) {
+            MigrationManager.runMigrations(config);
+          } else {
+            // The deployment owns the schema, but it must have every migration this SDK defines.
+            MigrationManager.validateSysDbVersion(config);
+          }
 
-        executor.start(
-            this,
-            new HashSet<>(this.lifecycleRegistry),
-            workflowRegistry.getWorkflowSnapshot(),
-            workflowRegistry.getInstanceSnapshot(),
-            workflowRegistry.getInternalWorkflowSnapshot(),
-            workflowRegistry.getInternalInstanceSnapshot(),
-            queueRegistry.getSnapshot(),
-            Set.copyOf(stepCheckpointStores),
-            keepCompletedStepCheckpoints,
-            alertHandler);
+          executor.start(
+              this,
+              new HashSet<>(this.lifecycleRegistry),
+              workflowRegistry.getWorkflowSnapshot(),
+              workflowRegistry.getInstanceSnapshot(),
+              workflowRegistry.getInternalWorkflowSnapshot(),
+              workflowRegistry.getInternalInstanceSnapshot(),
+              queueRegistry.getSnapshot(),
+              Set.copyOf(stepCheckpointStores),
+              keepCompletedStepCheckpoints,
+              alertHandler);
+        } catch (Throwable e) {
+          // Left in place, the executor would make every later launch() return at once with
+          // nothing running, and every other call fail on what it never started. Throwable, not
+          // Exception: a listener or enterprise provider written in another JVM language can throw
+          // a checked exception undeclared, and the reset must happen whatever close() throws.
+          try {
+            executor.close();
+          } catch (Throwable closeFailure) {
+            if (closeFailure != e) {
+              e.addSuppressed(closeFailure);
+            }
+          } finally {
+            dbosExecutor.compareAndSet(executor, null);
+          }
+          throw e;
+        }
       }
     }
   }
@@ -424,9 +455,14 @@ public class DBOS implements AutoCloseable {
   public void shutdown() {
     var current = dbosExecutor.get();
     if (current != null) {
-      current.close();
-      if (!dbosExecutor.compareAndSet(current, null)) {
-        logger.error("failed to set DBOS executor to null on shut down");
+      try {
+        current.close();
+      } finally {
+        // Cleared even when closing threw: close() has stopped all it could, and a closed
+        // executor left in place would make launch() return at once with nothing running.
+        if (!dbosExecutor.compareAndSet(current, null)) {
+          logger.error("failed to set DBOS executor to null on shut down");
+        }
       }
     }
     logger.info("DBOS shut down");
@@ -461,18 +497,44 @@ public class DBOS implements AutoCloseable {
    * @param duration amount of time to sleep
    */
   public void sleep(@NonNull Duration duration) {
+    sleep(duration, false);
+  }
+
+  /**
+   * Durable sleep, optionally suspending the workflow while it waits. Use this instead of
+   * Thread.sleep, especially in workflows. On restart or during recovery the original expected
+   * wakeup time is honoured as opposed to sleeping all over again.
+   *
+   * <p>With {@code suspend} true, a sleep that has long to run suspends the workflow in the
+   * database as SUSPENDED and exits its execution, instead of holding a thread and an executor
+   * slot. Once the duration has passed, the workflow is re-enqueued and the replayed sleep returns
+   * at once. A sleep that has a second or less to run stays in the thread. The call throws {@link
+   * dev.dbos.transact.exceptions.DBOSWorkflowSuspendedException} when it suspends the workflow,
+   * which workflow code must not catch.
+   *
+   * <p>Suspend mode is a Transact Enterprise feature: turn it on with {@link
+   * dev.dbos.transact.config.DBOSConfig#withSuspendMode}.
+   *
+   * @param duration amount of time to sleep
+   * @param suspend whether to suspend the workflow instead of waiting in its thread
+   * @throws IllegalStateException if {@code suspend} is true and the call is not made from a
+   *     workflow, is made from a step, or suspend mode is not on
+   */
+  public void sleep(@NonNull Duration duration, boolean suspend) {
     // Refused wherever it is called, so the same call does not fail differently inside a workflow.
     if (Validation.nullableExceedsMillis(Objects.requireNonNull(duration))) {
       throw new IllegalArgumentException(Validation.exceedsMillis("sleep duration"));
     }
-    if (!DBOSContext.inWorkflow() || DBOSContext.inStep()) {
+    // A suspending sleep goes to the executor even outside a workflow or in a step, so it is
+    // refused there instead of sleeping in this thread.
+    if (suspend || (DBOSContext.inWorkflow() && !DBOSContext.inStep())) {
+      ensureLaunched("sleep").sleep(duration, suspend);
+    } else {
       try {
         Thread.sleep(duration.toMillis());
       } catch (InterruptedException e) {
         Thread.currentThread().interrupt();
       }
-    } else {
-      ensureLaunched("sleep").sleep(duration);
     }
   }
 
@@ -750,9 +812,33 @@ public class DBOS implements AutoCloseable {
    * @param timeout duration after which the call times out
    * @return the message if there is one or else null
    */
-  public @NonNull @SuppressWarnings("unchecked") <T> Optional<T> recv(
-      @Nullable String topic, @NonNull Duration timeout) {
-    return Optional.ofNullable((T) ensureLaunched("recv").recv(topic, timeout));
+  public @NonNull <T> Optional<T> recv(@Nullable String topic, @NonNull Duration timeout) {
+    return recv(topic, timeout, false);
+  }
+
+  /**
+   * Get a message sent to a particular topic, optionally suspending the workflow while it waits.
+   *
+   * <p>With {@code suspend} true, a recv that has to wait suspends the workflow in the database as
+   * SUSPENDED and exits its execution, instead of holding a thread and an executor slot. A send on
+   * the topic, or the timeout, re-enqueues it, and the replayed recv returns the message. A message
+   * that is already waiting is returned without suspending. The call throws {@link
+   * dev.dbos.transact.exceptions.DBOSWorkflowSuspendedException} when it suspends the workflow,
+   * which workflow code must not catch.
+   *
+   * <p>Suspend mode is a Transact Enterprise feature: turn it on with {@link
+   * dev.dbos.transact.config.DBOSConfig#withSuspendMode}.
+   *
+   * @param topic the topic whose message to get
+   * @param timeout duration after which the call times out
+   * @param suspend whether to suspend the workflow instead of waiting in its thread
+   * @return the message if there is one or else null
+   * @throws IllegalStateException if {@code suspend} is true and suspend mode is not on
+   */
+  @SuppressWarnings("unchecked")
+  public @NonNull <T> Optional<T> recv(
+      @Nullable String topic, @NonNull Duration timeout, boolean suspend) {
+    return Optional.ofNullable((T) ensureLaunched("recv").recv(topic, timeout, suspend));
   }
 
   /**
@@ -864,20 +950,47 @@ public class DBOS implements AutoCloseable {
    * @param <E> Type of checked exception thrown by the workflow function, if any
    * @param workflowId ID of the workflow to resume; must not be null
    * @param queueName optional queue name to enqueue the resumed workflow to; if null, the workflow
-   *     will be resumed in the default execution context
+   *     goes back on its own queue, or the internal queue if it has none
    * @return A handle to the resumed workflow
    * @throws IllegalStateException if called before DBOS is launched
+   * @throws IllegalArgumentException if called from inside the workflow being resumed, or one of
+   *     its steps: a workflow can't resume itself. Also if {@code queueName} names a queue that
+   *     does not exist. Nothing is resumed.
+   */
+  public <T, E extends Exception> @NonNull WorkflowHandle<T, E> resumeWorkflow(
+      @NonNull String workflowId, @Nullable String queueName) {
+    return resumeWorkflow(workflowId, queueName, null);
+  }
+
+  /**
+   * Resume a workflow starting from the step after the last complete step, on a given queue and in
+   * a given partition. The workflow will continue execution from where it left off, replaying any
+   * completed steps deterministically.
+   *
+   * @param <T> Return type of the workflow function
+   * @param <E> Type of checked exception thrown by the workflow function, if any
+   * @param workflowId ID of the workflow to resume; must not be null
+   * @param queueName optional queue name to enqueue the resumed workflow to; if null, the workflow
+   *     goes back on its own queue, or the internal queue if it has none
+   * @param queuePartitionKey optional partition to enqueue the resumed workflow in; if null, the
+   *     workflow keeps its own partition
+   * @return A handle to the resumed workflow
+   * @throws IllegalStateException if called before DBOS is launched
+   * @throws IllegalArgumentException if called from inside the workflow being resumed, or one of
+   *     its steps: a workflow can't resume itself. Also if {@code queueName} names a queue that
+   *     does not exist, or a partition key is given with a queue that is not partitioned. Nothing
+   *     is resumed.
    */
   @SuppressWarnings("unchecked")
   public <T, E extends Exception> @NonNull WorkflowHandle<T, E> resumeWorkflow(
-      @NonNull String workflowId, @Nullable String queueName) {
-    var handles = resumeWorkflows(List.of(workflowId), queueName);
+      @NonNull String workflowId, @Nullable String queueName, @Nullable String queuePartitionKey) {
+    var handles = resumeWorkflows(List.of(workflowId), queueName, queuePartitionKey);
     assert (handles.size() == 1);
     return (WorkflowHandle<T, E>) handles.get(0);
   }
 
   /**
-   * Resume a workflow starting from the step after the last complete step using the default queue.
+   * Resume a workflow starting from the step after the last complete step, back on its own queue.
    * This method is equivalent to calling {@code resumeWorkflow(workflowId, null)}. The workflow
    * will continue execution from where it left off, replaying any completed steps
    * deterministically.
@@ -887,6 +1000,8 @@ public class DBOS implements AutoCloseable {
    * @param workflowId ID of the workflow to resume; must not be null
    * @return A handle to the resumed workflow
    * @throws IllegalStateException if called before DBOS is launched
+   * @throws IllegalArgumentException if called from inside the workflow being resumed, or one of
+   *     its steps: a workflow can't resume itself. Nothing is resumed.
    */
   public <T, E extends Exception> @NonNull WorkflowHandle<T, E> resumeWorkflow(
       @NonNull String workflowId) {
@@ -900,29 +1015,79 @@ public class DBOS implements AutoCloseable {
    * any completed steps deterministically.
    *
    * @param workflowIds a list of workflow IDs to resume; must not be null
-   * @param queueName optional queue name to enqueue the resumed workflows to; if null, the
-   *     workflows will be resumed in the default execution context
+   * @param queueName optional queue name to enqueue the resumed workflows to; if null, each
+   *     workflow goes back on its own queue, or the internal queue if it has none
    * @return A list of handles to the resumed workflows
    * @throws IllegalStateException if called before DBOS is launched
+   * @throws IllegalArgumentException if called from inside one of the workflows being resumed, or
+   *     one of its steps: a workflow can't resume itself. Also if {@code queueName} names a queue
+   *     that does not exist. Nothing is resumed.
    */
   public @NonNull List<WorkflowHandle<Object, Exception>> resumeWorkflows(
       @NonNull List<String> workflowIds, @Nullable String queueName) {
-    return ensureLaunched("resumeWorkflow").resumeWorkflows(workflowIds, queueName);
+    return resumeWorkflows(workflowIds, queueName, null);
   }
 
   /**
-   * Resume multiple workflows starting from the step after the last complete step for each workflow
-   * using the default queue. This method is equivalent to calling {@code
+   * Resume multiple workflows starting from the step after the last complete step for each
+   * workflow, on a given queue and in a given partition. Each workflow will continue execution from
+   * where it left off, replaying any completed steps deterministically.
+   *
+   * @param workflowIds a list of workflow IDs to resume; must not be null
+   * @param queueName optional queue name to enqueue the resumed workflows to; if null, each
+   *     workflow goes back on its own queue, or the internal queue if it has none
+   * @param queuePartitionKey optional partition to enqueue the resumed workflows in; if null, each
+   *     workflow keeps its own partition
+   * @return A list of handles to the resumed workflows
+   * @throws IllegalStateException if called before DBOS is launched
+   * @throws IllegalArgumentException if called from inside one of the workflows being resumed, or
+   *     one of its steps: a workflow can't resume itself. Also if {@code queueName} names a queue
+   *     that does not exist, or a partition key is given with a queue that is not partitioned.
+   *     Nothing is resumed.
+   */
+  public @NonNull List<WorkflowHandle<Object, Exception>> resumeWorkflows(
+      @NonNull List<String> workflowIds,
+      @Nullable String queueName,
+      @Nullable String queuePartitionKey) {
+    return ensureLaunched("resumeWorkflow")
+        .resumeWorkflows(workflowIds, queueName, queuePartitionKey);
+  }
+
+  /**
+   * Resume multiple workflows starting from the step after the last complete step for each
+   * workflow, each back on its own queue. This method is equivalent to calling {@code
    * resumeWorkflows(workflowIds, null)}. Each workflow will continue execution from where it left
    * off, replaying any completed steps deterministically.
    *
    * @param workflowIds a list of workflow IDs to resume; must not be null
    * @return A list of handles to the resumed workflows
    * @throws IllegalStateException if called before DBOS is launched
+   * @throws IllegalArgumentException if called from inside one of the workflows being resumed, or
+   *     one of its steps: a workflow can't resume itself. Nothing is resumed.
    */
   public @NonNull List<WorkflowHandle<Object, Exception>> resumeWorkflows(
       @NonNull List<String> workflowIds) {
     return resumeWorkflows(workflowIds, null);
+  }
+
+  /**
+   * Recover the PENDING workflows of the given executors, of every application version, by
+   * re-enqueueing them.
+   *
+   * <p>Pass only executors known to be dead. A workflow still running on a named executor, this
+   * process's own included, is re-enqueued all the same: another executor can claim it and start a
+   * second run, and the first one runs on until its next checkpoint, so code between checkpoints
+   * can run twice.
+   *
+   * @param executorIds IDs of the executors whose workflows to recover; must not be null
+   * @return Handles to the recovered workflows. Only an executor on a workflow's own application
+   *     version dequeues it, so a handle's {@code getResult()} waits for one, forever if none runs
+   * @throws IllegalStateException if called before DBOS is launched, or from within a workflow or
+   *     step
+   */
+  public @NonNull List<WorkflowHandle<Object, Exception>> recoverWorkflows(
+      @NonNull List<String> executorIds) {
+    return ensureLaunched("recoverWorkflows").recoverWorkflows(executorIds);
   }
 
   /***
@@ -932,6 +1097,8 @@ public class DBOS implements AutoCloseable {
    *
    * @param workflowId ID of the workflow to cancel
    * @throws IllegalStateException if called before DBOS is launched
+   * @throws IllegalArgumentException if called from inside the workflow being cancelled, or one of
+   *     its steps: a workflow can't cancel itself. Nothing is cancelled.
    */
   public void cancelWorkflow(@NonNull String workflowId) {
     cancelWorkflows(List.of(workflowId), false);
@@ -943,6 +1110,8 @@ public class DBOS implements AutoCloseable {
    * @param workflowId ID of the workflow to cancel
    * @param cancelChildren if true, recursively cancel all descendant workflows
    * @throws IllegalStateException if called before DBOS is launched
+   * @throws IllegalArgumentException if called from inside the workflow being cancelled, or one of
+   *     its steps: a workflow can't cancel itself. Nothing is cancelled.
    */
   public void cancelWorkflow(@NonNull String workflowId, boolean cancelChildren) {
     cancelWorkflows(List.of(workflowId), cancelChildren);
@@ -954,6 +1123,8 @@ public class DBOS implements AutoCloseable {
    *
    * @param workflowIds a list of workflow IDs to cancel; must not be null
    * @throws IllegalStateException if called before DBOS is launched
+   * @throws IllegalArgumentException if called from inside one of the workflows being cancelled, or
+   *     one of its steps: a workflow can't cancel itself. Nothing is cancelled.
    */
   public void cancelWorkflows(@NonNull List<String> workflowIds) {
     cancelWorkflows(workflowIds, false);
@@ -965,6 +1136,8 @@ public class DBOS implements AutoCloseable {
    * @param workflowIds a list of workflow IDs to cancel; must not be null
    * @param cancelChildren if true, recursively cancel all descendant workflows
    * @throws IllegalStateException if called before DBOS is launched
+   * @throws IllegalArgumentException if called from inside one of the workflows being cancelled, or
+   *     one of its steps: a workflow can't cancel itself. Nothing is cancelled.
    */
   public void cancelWorkflows(@NonNull List<String> workflowIds, boolean cancelChildren) {
     ensureLaunched("cancelWorkflows").cancelWorkflows(workflowIds, cancelChildren);
@@ -976,6 +1149,8 @@ public class DBOS implements AutoCloseable {
    *
    * @param workflowId ID of the workflow to delete; must not be null
    * @throws IllegalStateException if called before DBOS is launched
+   * @throws IllegalArgumentException if called from inside the workflow being deleted, or one of
+   *     its steps: a workflow can't delete itself. Nothing is deleted.
    */
   public void deleteWorkflow(@NonNull String workflowId) {
     deleteWorkflows(List.of(workflowId), false);
@@ -989,6 +1164,8 @@ public class DBOS implements AutoCloseable {
    * @param deleteChildren if true, also delete any child workflows; if false, preserve child
    *     workflows
    * @throws IllegalStateException if called before DBOS is launched
+   * @throws IllegalArgumentException if called from inside the workflow being deleted, or one of
+   *     its steps: a workflow can't delete itself. Nothing is deleted.
    */
   public void deleteWorkflow(@NonNull String workflowId, boolean deleteChildren) {
     deleteWorkflows(List.of(workflowId), deleteChildren);
@@ -1000,6 +1177,8 @@ public class DBOS implements AutoCloseable {
    *
    * @param workflowIds a list of workflow IDs to delete; must not be null
    * @throws IllegalStateException if called before DBOS is launched
+   * @throws IllegalArgumentException if called from inside one of the workflows being deleted, or
+   *     one of its steps: a workflow can't delete itself. Nothing is deleted.
    */
   public void deleteWorkflows(@NonNull List<String> workflowIds) {
     deleteWorkflows(workflowIds, false);
@@ -1022,6 +1201,8 @@ public class DBOS implements AutoCloseable {
    * @param deleteChildren if true, also delete any child workflows; if false, preserve child
    *     workflows
    * @throws IllegalStateException if called before DBOS is launched
+   * @throws IllegalArgumentException if called from inside one of the workflows being deleted, or
+   *     one of its steps: a workflow can't delete itself. Nothing is deleted.
    */
   public void deleteWorkflows(@NonNull List<String> workflowIds, boolean deleteChildren) {
     ensureLaunched("deleteWorkflows").deleteWorkflows(workflowIds, deleteChildren);
@@ -1052,8 +1233,11 @@ public class DBOS implements AutoCloseable {
    * @param <E> Checked exception thrown by the workflow function, if any
    * @param workflowId Original workflow Id
    * @param startStep Start execution from this step. Prior steps copied over
-   * @param options {@link ForkOptions} containing forkedWorkflowId, applicationVersion, timeout
+   * @param options {@link ForkOptions} containing forkedWorkflowId, applicationVersion, timeout,
+   *     and the queue and partition key, which default to the original's
    * @return handle to the workflow
+   * @throws IllegalArgumentException if the options name a queue that does not exist, or a
+   *     partition key with a named queue that is not partitioned
    */
   public <T, E extends Exception> @NonNull WorkflowHandle<T, E> forkWorkflow(
       @NonNull String workflowId, int startStep, @NonNull ForkOptions options) {
@@ -1103,8 +1287,8 @@ public class DBOS implements AutoCloseable {
    * @return handle to the rewound workflow
    * @throws dev.dbos.transact.exceptions.DBOSNonExistentWorkflowException if the workflow does not
    *     exist
-   * @throws IllegalArgumentException if {@code startStep} is negative, the queue does not exist, or
-   *     the partition key does not match whether the queue is partitioned
+   * @throws IllegalArgumentException if {@code startStep} is negative, or the options name a queue
+   *     that does not exist, or a partition key with a named queue that is not partitioned
    * @throws IllegalStateException if the workflow is not in a terminal state, or its status changed
    *     while it was being rewound; in the second case, retry the rewind
    * @throws RuntimeException if a transactional step factory's checkpoints could not be deleted;
@@ -1112,7 +1296,9 @@ public class DBOS implements AutoCloseable {
    */
   public <T, E extends Exception> @NonNull WorkflowHandle<T, E> rewindWorkflow(
       @NonNull String workflowId, int startStep, @NonNull RewindOptions options) {
-    return ensureLaunched("rewindWorkflow").rewindWorkflow(workflowId, startStep, options);
+    var executor = ensureLaunched("rewindWorkflow");
+    executor.rewindWorkflows(List.of(new WorkflowRewind(workflowId, startStep)), options);
+    return executor.retrieveWorkflow(workflowId);
   }
 
   /**

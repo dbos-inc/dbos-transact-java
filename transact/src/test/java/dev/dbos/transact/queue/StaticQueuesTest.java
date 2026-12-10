@@ -150,6 +150,35 @@ public class StaticQueuesTest {
   }
 
   @Test
+  public void aZeroConcurrencyPausesAnInMemoryQueue() throws Exception {
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> dbos.registerQueue(new Queue("static-negative").withConcurrency(-1)));
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> dbos.registerQueue(new Queue("static-negative").withWorkerConcurrency(-1)));
+
+    var paused = new Queue("static-paused").withConcurrency(0);
+    var running = new Queue("static-running");
+    dbos.registerQueues(paused, running);
+
+    ServiceQ serviceQ = dbos.registerProxy(ServiceQ.class, new ServiceQImpl());
+    dbos.launch();
+    DBOSTestAccess.getQueueService(dbos).setSpeedupForTest();
+
+    var held =
+        dbos.startWorkflow(
+            () -> serviceQ.simpleQWorkflow("p"), new StartWorkflowOptions().withQueue(paused));
+    // A queue polled alongside it runs, so the paused one is held for want of room.
+    var sibling =
+        dbos.startWorkflow(
+            () -> serviceQ.simpleQWorkflow("r"), new StartWorkflowOptions().withQueue(running));
+    assertEquals("rr", sibling.getResult());
+    Thread.sleep(500);
+    assertEquals(WorkflowState.ENQUEUED, held.getStatus().status());
+  }
+
+  @Test
   public void testQueuedWorkflow() throws Exception {
 
     Queue firstQ = new Queue("firstQueue").withConcurrency(1).withWorkerConcurrency(1);
@@ -562,23 +591,25 @@ public class StaticQueuesTest {
     for (int i = 0; i < 4; i++) {
       String wfid = "id" + i;
       var status = builder.workflowId(wfid).deduplicationId("dedup" + i).build();
-      systemDatabase.initWorkflowStatus(status, null);
+      systemDatabase.initWorkflowStatus(status, null, null);
     }
 
     var readBack = systemDatabase.listWorkflows(new ListWorkflowsInput("id0")).get(0);
     assertEquals(List.of("admin", "operator"), readBack.authenticatedRoles());
 
     List<String> idsToRun =
-        systemDatabase.startQueuedWorkflows(
-            qwithWCLimit, executorId, appVersion, null, 0, 0, "test-claim");
+        systemDatabase
+            .startQueuedWorkflows(qwithWCLimit, executorId, appVersion, null, 0, 0, "test-claim")
+            .workflowIds();
 
     assertEquals(2, idsToRun.size());
 
     // 2 are now in Pending; pass localRunningCount=2 to simulate in-memory tracking.
     // So no de queueing
     idsToRun =
-        systemDatabase.startQueuedWorkflows(
-            qwithWCLimit, executorId, appVersion, null, 2, 2, "test-claim");
+        systemDatabase
+            .startQueuedWorkflows(qwithWCLimit, executorId, appVersion, null, 2, 2, "test-claim")
+            .workflowIds();
     assertEquals(0, idsToRun.size());
 
     // mark the first 2 as success
@@ -587,21 +618,24 @@ public class StaticQueuesTest {
 
     // next 2 get dequeued
     idsToRun =
-        systemDatabase.startQueuedWorkflows(
-            qwithWCLimit, executorId, appVersion, null, 0, 0, "test-claim");
+        systemDatabase
+            .startQueuedWorkflows(qwithWCLimit, executorId, appVersion, null, 0, 0, "test-claim")
+            .workflowIds();
     assertEquals(2, idsToRun.size());
 
     DBUtils.updateAllWorkflowStates(
         dataSource, WorkflowState.PENDING.name(), WorkflowState.SUCCESS.name());
     idsToRun =
-        systemDatabase.startQueuedWorkflows(
-            qwithWCLimit,
-            Constants.DEFAULT_EXECUTORID,
-            Constants.DEFAULT_APP_VERSION,
-            null,
-            0,
-            0,
-            "test-claim");
+        systemDatabase
+            .startQueuedWorkflows(
+                qwithWCLimit,
+                Constants.DEFAULT_EXECUTORID,
+                Constants.DEFAULT_APP_VERSION,
+                null,
+                0,
+                0,
+                "test-claim")
+            .workflowIds();
     assertEquals(0, idsToRun.size());
   }
 
@@ -645,7 +679,7 @@ public class StaticQueuesTest {
     for (int i = 0; i < 2; i++) {
       String wfid = "id" + i;
       var status = builder.workflowId(wfid).deduplicationId("dedup" + i).build();
-      systemDatabase.initWorkflowStatus(status, null);
+      systemDatabase.initWorkflowStatus(status, null, null);
     }
 
     // executor2
@@ -654,29 +688,32 @@ public class StaticQueuesTest {
       String wfid = "id" + i;
       var status =
           builder.workflowId(wfid).deduplicationId("dedup" + i).executorId(executor2).build();
-      systemDatabase.initWorkflowStatus(status, null);
+      systemDatabase.initWorkflowStatus(status, null, null);
 
       DBUtils.setWorkflowState(dataSource, wfid, WorkflowState.PENDING.name());
     }
 
     List<String> idsToRun =
-        systemDatabase.startQueuedWorkflows(
-            qwithWCLimit, executorId, appVersion, null, 0, 0, "test-claim");
+        systemDatabase
+            .startQueuedWorkflows(qwithWCLimit, executorId, appVersion, null, 0, 0, "test-claim")
+            .workflowIds();
     // 0 because global concurrency limit is reached
     assertEquals(0, idsToRun.size());
 
     DBUtils.updateAllWorkflowStates(
         dataSource, WorkflowState.PENDING.name(), WorkflowState.SUCCESS.name());
     idsToRun =
-        systemDatabase.startQueuedWorkflows(
-            qwithWCLimit,
-            // executorId,
-            executor2,
-            appVersion,
-            null,
-            0,
-            0,
-            "test-claim");
+        systemDatabase
+            .startQueuedWorkflows(
+                qwithWCLimit,
+                // executorId,
+                executor2,
+                appVersion,
+                null,
+                0,
+                0,
+                "test-claim")
+            .workflowIds();
     assertEquals(2, idsToRun.size());
   }
 
@@ -749,7 +786,7 @@ public class StaticQueuesTest {
     // two workflows this executor is still running alone -- they are PENDING under "local", which
     // this sweep does not name, so they keep the two concurrency slots they are actually using.
     var executor = DBOSTestAccess.getDbosExecutor(dbos);
-    List<String> recovered = executor.recoverPendingWorkflows(List.of("other"));
+    List<String> recovered = executor.recoverPendingWorkflows(List.of("other"), null);
     assertEquals(List.of(handle3.workflowId()), recovered);
 
     assertEquals(2, impl.counter.get());
@@ -800,7 +837,8 @@ public class StaticQueuesTest {
 
   @Test
   public void testResumingQueuedWorkflows() throws Exception {
-    // Resuming an ENQUEUED workflow bypasses the queue concurrency limit and runs it immediately.
+    // Resuming an ENQUEUED workflow leaves it on its queue, behind the concurrency limit. Resuming
+    // it onto the internal queue bypasses the limit and runs it immediately.
     Queue queue = new Queue("test_queue").withConcurrency(1);
     dbos.registerQueue(queue);
 
@@ -818,10 +856,18 @@ public class StaticQueuesTest {
     impl.wfSemaphore.acquire(1);
     assertEquals(WorkflowState.ENQUEUED, regularHandle.getStatus().status());
 
-    var resumedHandle = dbos.<Integer, Exception>resumeWorkflow("resumable");
-    assertEquals(99, (int) resumedHandle.getResult());
+    try {
+      dbos.resumeWorkflow("resumable");
+      var status = regularHandle.getStatus();
+      assertEquals(WorkflowState.ENQUEUED, status.status());
+      assertEquals("test_queue", status.queueName());
 
-    impl.latch.countDown();
+      var resumedHandle =
+          dbos.<Integer, Exception>resumeWorkflow("resumable", Constants.DBOS_INTERNAL_QUEUE);
+      assertEquals(99, (int) resumedHandle.getResult());
+    } finally {
+      impl.latch.countDown();
+    }
     blockedHandle.getResult();
     assertTrue(DBUtils.queueEntriesAreCleanedUp(dataSource));
   }

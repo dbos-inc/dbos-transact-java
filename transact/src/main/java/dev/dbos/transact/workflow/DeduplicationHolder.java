@@ -26,7 +26,8 @@ import org.jspecify.annotations.Nullable;
  * @param workflowName the holding workflow's name, or null if unknown
  * @param className the holding workflow's class name, or null if unknown
  * @param instanceName the holding workflow's instance name, or null if it has none or is unknown
- * @param status the holding workflow's status, or null if unknown
+ * @param status the holding workflow's status, {@link WorkflowState#UNKNOWN} if this version does
+ *     not know it, or null if it was not read
  * @param isDebounced whether the holder is a debounced workflow whose deduplication ID is a
  *     debounce key
  */

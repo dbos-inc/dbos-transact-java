@@ -69,6 +69,60 @@ public class ClientQueueTest {
   }
 
   @Test
+  public void testClientZeroConcurrencyPausesAndNegativeIsRefused() {
+    try (var client = pgContainer.dbosClient()) {
+      client.registerQueue(
+          "cq-paused", new QueueOptions().withConcurrency(0).withWorkerConcurrency(0));
+      var paused = client.findQueue("cq-paused").orElseThrow();
+      assertEquals(0, paused.concurrency());
+      assertEquals(0, paused.workerConcurrency());
+
+      assertThrows(
+          IllegalArgumentException.class,
+          () -> client.registerQueue("cq-negative", new QueueOptions().withConcurrency(-1)));
+      assertTrue(client.findQueue("cq-negative").isEmpty());
+      assertThrows(
+          IllegalArgumentException.class,
+          () -> client.updateQueue("cq-paused", new QueueOptions().withWorkerConcurrency(-1)));
+
+      client.registerQueue("cq-running", new QueueOptions().withConcurrency(5));
+      client.updateQueue("cq-running", new QueueOptions().withConcurrency(0));
+      assertEquals(0, client.findQueue("cq-running").orElseThrow().concurrency());
+      client.updateQueue("cq-running", new QueueOptions().withConcurrency(3));
+      assertEquals(3, client.findQueue("cq-running").orElseThrow().concurrency());
+    }
+  }
+
+  @Test
+  @SuppressWarnings("removal") // sets the deprecated partitionQueue flag to see it refused
+  public void testClientRefusesPartitionQueueAlongsidePartitionLimit() {
+    try (var client = pgContainer.dbosClient()) {
+      var ex =
+          assertThrows(
+              IllegalArgumentException.class,
+              () ->
+                  client.registerQueue(
+                      "cq-flag-and-limit",
+                      new QueueOptions().andPartitionQueue(true).withPartitionConcurrency(2)));
+      assertTrue(ex.getMessage().contains("set only one of them"), ex.getMessage());
+      assertTrue(client.findQueue("cq-flag-and-limit").isEmpty());
+
+      client.registerQueue("cq-flag-update", new QueueOptions().withConcurrency(4));
+      var updateEx =
+          assertThrows(
+              IllegalArgumentException.class,
+              () ->
+                  client.updateQueue(
+                      "cq-flag-update",
+                      new QueueOptions()
+                          .andPartitionQueue(true)
+                          .withPartitionWorkerConcurrency(1)));
+      assertTrue(updateEx.getMessage().contains("set only one of them"), updateEx.getMessage());
+      assertFalse(client.findQueue("cq-flag-update").orElseThrow().isPartitioned());
+    }
+  }
+
+  @Test
   public void testClientNeverUpdate() {
     try (var client = pgContainer.dbosClient()) {
       client.registerQueue("cq-never", new QueueOptions().withConcurrency(5));

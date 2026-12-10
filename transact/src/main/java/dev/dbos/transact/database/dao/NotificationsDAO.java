@@ -3,7 +3,9 @@ package dev.dbos.transact.database.dao;
 import static java.util.stream.Collectors.joining;
 
 import dev.dbos.transact.Constants;
+import dev.dbos.transact.database.DatabaseTime;
 import dev.dbos.transact.database.DbContext;
+import dev.dbos.transact.database.DurableDeadline;
 import dev.dbos.transact.database.GetEventCaller;
 import dev.dbos.transact.database.SendCaller;
 import dev.dbos.transact.database.SqlTransaction;
@@ -15,6 +17,7 @@ import dev.dbos.transact.exceptions.DBOSNonExistentWorkflowException;
 import dev.dbos.transact.exceptions.DBOSWorkflowExecutionConflictException;
 import dev.dbos.transact.json.DBOSSerializer;
 import dev.dbos.transact.json.SerializationUtil;
+import dev.dbos.transact.spi.RecordedRecv;
 import dev.dbos.transact.workflow.SendMessage;
 import dev.dbos.transact.workflow.internal.StepResult;
 
@@ -36,6 +39,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
 
 import org.jspecify.annotations.NonNull;
@@ -213,6 +217,12 @@ public class NotificationsDAO {
               throw e;
             }
 
+            wakeReceivers(
+                conn,
+                ctx.schema(),
+                rows.stream().map(InsertRow::destId).distinct().sorted().toList(),
+                rows.stream().map(InsertRow::topic).distinct().sorted().toList());
+
             // The owner is checked after the messages, so the status row is locked last, as every
             // fenced write locks it. Recording the step checks it first; a send from inside a step
             // has no step to record, so it is checked on its own.
@@ -229,6 +239,54 @@ public class NotificationsDAO {
     }
   }
 
+  /**
+   * Makes the SUSPENDED receivers waiting on one of {@code topics} due, so whichever executor
+   * re-enqueues SUSPENDED workflows picks them up. Runs on every send, whether or not this process
+   * suspends receivers itself, so any sender wakes a workflow another process suspended. A
+   * primary-key probe per destination, which matches nothing in the common case.
+   *
+   * <p>The match is destinations x topics, so a batch sending A on topic X and B on topic Y also
+   * wakes A if it waits on Y. That is harmless: the replayed recv finds no message and suspends
+   * again.
+   *
+   * <p>The status is tested in SET, not WHERE, so the planner cannot choose to scan the partial
+   * index on SUSPENDED rows rather than probe the primary key.
+   */
+  private static void wakeReceivers(
+      Connection conn, String schema, List<String> destinations, List<String> topics)
+      throws SQLException {
+    if (destinations.isEmpty()) {
+      return;
+    }
+    final String sql =
+        """
+          UPDATE "%s".workflow_status
+             SET delay_until_epoch_ms =
+                 CASE WHEN status = 'SUSPENDED' THEN 0 ELSE delay_until_epoch_ms END
+           WHERE workflow_uuid = ANY(?) AND suspend_key = ANY(?)
+        """
+            .formatted(schema);
+    try (PreparedStatement stmt = conn.prepareStatement(sql)) {
+      stmt.setArray(1, conn.createArrayOf("text", destinations.toArray(String[]::new)));
+      stmt.setArray(2, conn.createArrayOf("text", topics.toArray(String[]::new)));
+      stmt.executeUpdate();
+    }
+  }
+
+  /**
+   * What the recv recorded under {@code stepId} returned, if it has run. A recv that recorded no
+   * message, because its timeout passed or a peer took the message it saw, records none.
+   */
+  public static Optional<RecordedRecv> recordedRecv(
+      DbContext ctx, String workflowId, int stepId, String ownerXid) throws SQLException {
+    var result = StepsDAO.checkStepResult(ctx, workflowId, stepId, "DBOS.recv", ownerXid);
+    if (result == null) {
+      return Optional.empty();
+    }
+    return Optional.of(
+        new RecordedRecv(result.output() != null ? result.toResult(ctx.serializer()) : null));
+  }
+
   public static Object recv(
       DbContext ctx,
       String workflowId,
@@ -238,7 +296,8 @@ public class NotificationsDAO {
       String topic,
       Duration dbPollingInterval,
       Function<SignalKey, Subscription> createSubscription,
-      String ownerXid)
+      String ownerXid,
+      AtomicReference<DatabaseTime> firstReading)
       throws SQLException {
 
     if (Objects.requireNonNull(workflowId).isEmpty()) {
@@ -262,7 +321,6 @@ public class NotificationsDAO {
     logger.debug(
         "Running recv, workflowId: {}, stepId: {}, topic: {}", workflowId, stepId, recvTopic);
 
-    var startTime = System.currentTimeMillis();
     var messageKey = new SignalKey.Message(workflowId, recvTopic);
     var selectSql =
         """
@@ -271,7 +329,12 @@ public class NotificationsDAO {
         """
             .formatted(ctx.schema());
 
-    var timeoutAt = StepsDAO.durableDeadline(ctx, workflowId, timeoutStepId, timeout, ownerXid);
+    // The deadline is on the database's clock, and so is the time left until it, measured from the
+    // reading the deadline came with. The step's stamps come from that reading too.
+    var deadline =
+        StepsDAO.durableDeadline(ctx, workflowId, timeoutStepId, timeout, ownerXid, firstReading);
+    var clock = deadline.clock();
+    var startTime = clock.epochMs();
     while (true) {
       ctx.checkClosed();
       try (var messageSignal = createSubscription.apply(messageKey)) {
@@ -289,12 +352,11 @@ public class NotificationsDAO {
           WorkflowDAO.checkWorkflow(conn, ctx.schema(), workflowId, ownerXid);
         }
 
-        var duration = Duration.between(Instant.now(), timeoutAt);
+        var duration = deadline.remaining();
         if (duration.isNegative() || duration.isZero()) {
           var output = SerializationUtil.serializeValue(null, null, ctx.serializer());
           var stepResult = StepResult.ofOutput(workflowId, stepId, stepName, output);
-          StepsDAO.recordStepResult(
-              ctx, stepResult, startTime, System.currentTimeMillis(), ownerXid);
+          StepsDAO.recordStepResult(ctx, stepResult, startTime, clock.nowEpochMs(), ownerXid);
           return null;
         }
 
@@ -374,7 +436,7 @@ public class NotificationsDAO {
                             null,
                             serialization);
                     StepsDAO.recordStepResult(
-                        ctx, conn, output, startTime, System.currentTimeMillis(), ownerXid);
+                        ctx, conn, output, startTime, clock.nowEpochMs(), ownerXid);
 
                     return deserializedMessage;
                   }));
@@ -537,7 +599,8 @@ public class NotificationsDAO {
       Duration timeout,
       @Nullable GetEventCaller caller,
       Duration dbPollingInterval,
-      Function<SignalKey, Subscription> notificationRegistry)
+      Function<SignalKey, Subscription> notificationRegistry,
+      AtomicReference<DatabaseTime> firstReading)
       throws SQLException {
 
     if (Objects.requireNonNull(workflowId).isEmpty()) {
@@ -566,14 +629,33 @@ public class NotificationsDAO {
           key);
     }
 
-    var startTime = System.currentTimeMillis();
     var eventKey = new SignalKey.Event(workflowId, key);
-    var timeoutAt =
-        caller != null
-            ? StepsDAO.durableDeadline(
-                ctx, caller.workflowId(), caller.timeoutStepId(), timeout, caller.ownerXid())
-            // Held at the largest instant, as inside a workflow, rather than overflowing.
-            : Instant.ofEpochMilli(StepsDAO.deadlineEpochMs(System.currentTimeMillis(), timeout));
+    DurableDeadline deadline;
+    if (caller != null) {
+      // On the database's clock, as recv's is; the step's stamps come from the same reading.
+      deadline =
+          StepsDAO.durableDeadline(
+              ctx,
+              caller.workflowId(),
+              caller.timeoutStepId(),
+              timeout,
+              caller.ownerXid(),
+              firstReading);
+    } else {
+      // Outside a workflow nothing is recorded or shared, so this JVM's clock stands in for the
+      // database's. Held at the largest instant, as inside a workflow, rather than overflowing.
+      var clock =
+          firstReading.updateAndGet(
+              first ->
+                  first != null
+                      ? first
+                      : new DatabaseTime(System.currentTimeMillis(), System.nanoTime()));
+      deadline =
+          new DurableDeadline(
+              Instant.ofEpochMilli(StepsDAO.deadlineEpochMs(clock.epochMs(), timeout)), clock);
+    }
+    var clock = deadline.clock();
+    var startTime = clock.epochMs();
     GetEventResult result = null;
 
     while (true) {
@@ -593,7 +675,7 @@ public class NotificationsDAO {
           }
         }
 
-        var duration = Duration.between(Instant.now(), timeoutAt);
+        var duration = deadline.remaining();
         if (duration.isNegative() || duration.isZero()) {
           var serialized = SerializationUtil.serializeValue(null, null, ctx.serializer());
           result = new GetEventResult(serialized.serializedValue(), serialized.serialization());
@@ -620,8 +702,7 @@ public class NotificationsDAO {
               null,
               null,
               result.serialization());
-      StepsDAO.recordStepResult(
-          ctx, stepResult, startTime, System.currentTimeMillis(), caller.ownerXid());
+      StepsDAO.recordStepResult(ctx, stepResult, startTime, clock.nowEpochMs(), caller.ownerXid());
     }
 
     return SerializationUtil.deserializeValue(

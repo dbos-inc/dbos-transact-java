@@ -60,7 +60,8 @@ public class RecordStepResultTest {
             () -> false,
             "test-executor",
             dbosConfig.appName(),
-            new PollingLimiter(0));
+            new PollingLimiter(0),
+            false);
   }
 
   // Starts the workflow directly and returns the token its execution owns it with.
@@ -73,6 +74,7 @@ public class RecordStepResultTest {
                 .appVersion("1.0.0")
                 .priority(0)
                 .build(),
+            null,
             null)
         .ownerXid();
   }

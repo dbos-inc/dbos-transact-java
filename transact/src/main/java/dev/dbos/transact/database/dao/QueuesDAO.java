@@ -1,7 +1,11 @@
 package dev.dbos.transact.database.dao;
 
+import dev.dbos.transact.database.AdvisoryLocks;
 import dev.dbos.transact.database.DbContext;
+import dev.dbos.transact.database.DequeueResult;
+import dev.dbos.transact.database.DequeueResult.StopReason;
 import dev.dbos.transact.database.SystemDatabase;
+import dev.dbos.transact.internal.DebugTriggers;
 import dev.dbos.transact.workflow.Field;
 import dev.dbos.transact.workflow.Queue;
 import dev.dbos.transact.workflow.QueueOptions;
@@ -15,7 +19,9 @@ import java.sql.SQLException;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 
 import org.jspecify.annotations.Nullable;
@@ -28,7 +34,7 @@ public class QueuesDAO {
 
   private static final Logger logger = LoggerFactory.getLogger(QueuesDAO.class);
 
-  public static List<String> startQueuedWorkflows(
+  public static DequeueResult startQueuedWorkflows(
       DbContext ctx,
       Queue queue,
       String executorId,
@@ -51,50 +57,70 @@ public class QueuesDAO {
     // A queue-wide concurrency limit or limiter is a budget shared with every other executor.
     boolean queueWideBudget = limits.concurrency() != null || limits.rateLimit() != null;
     // Spending a queue-wide budget while sweeping one partition at a time is a write skew: each
-    // partition's sweep reads the same budget and claims against its own snapshot, so the
-    // partitions together can overshoot it. Only serializability rules that out.
+    // partition's claim reads the same budget, so the claim lock must span the whole queue.
     boolean crossPartitionBudget = queueWideBudget && partition != null;
     boolean sharedBudget =
         queueWideBudget
             || limits.partitionConcurrency() != null
             || limits.partitionRateLimit() != null;
 
+    long maxTasks = Integer.MAX_VALUE;
+
+    // This worker's own limits use the caller-supplied in-memory counts and need no database, so a
+    // full worker returns before taking a claim lock a peer could use.
+    if (limits.workerConcurrency() != null) {
+      // A limit of 0 or less is a paused queue, not one running over its limit.
+      if (limits.workerConcurrency() > 0 && localRunningCount > limits.workerConcurrency()) {
+        logger.warn(
+            "Local running workflows ({}) on queue {} exceeds the worker concurrency limit ({})",
+            localRunningCount,
+            queue.name(),
+            limits.workerConcurrency());
+      }
+      maxTasks = Math.min(maxTasks, Math.max(0, limits.workerConcurrency() - localRunningCount));
+      if (maxTasks == 0) {
+        return DequeueResult.stopped(StopReason.WORKER_CONCURRENCY);
+      }
+    }
+    if (limits.partitionWorkerConcurrency() != null) {
+      maxTasks =
+          Math.min(
+              maxTasks,
+              Math.max(0, limits.partitionWorkerConcurrency() - partitionLocalRunningCount));
+      if (maxTasks == 0) {
+        return DequeueResult.stopped(StopReason.PARTITION_WORKER_CONCURRENCY);
+      }
+    }
+
+    // Workers that pick the same head collide on its row lock, but workers that pick different
+    // heads -- different versions mid-deploy, or a higher-priority row enqueued between their reads
+    // -- lock different rows, and no isolation short of SERIALIZABLE stops both claiming. So a
+    // claim that spends a shared budget first takes an advisory lock on that budget's scope.
+    // CockroachDB has no advisory locks to rely on, so there the claim runs at SERIALIZABLE.
+    boolean useClaimLock = sharedBudget && !ctx.isCockroach();
     try (Connection connection = ctx.getConnection()) {
       connection.setAutoCommit(false);
-      // Worker-scoped concurrency is tracked in memory and needs no consistent DB snapshot, so a
-      // dequeue bounded only by that stays at READ COMMITTED.
-      if (crossPartitionBudget) {
-        connection.setTransactionIsolation(Connection.TRANSACTION_SERIALIZABLE);
+      if (useClaimLock) {
+        // The lock keeps other claimers out, so each statement need only see what the previous
+        // holder committed, which a snapshot taken before the lock was granted would not.
+        connection.setTransactionIsolation(Connection.TRANSACTION_READ_COMMITTED);
       } else if (sharedBudget) {
-        connection.setTransactionIsolation(Connection.TRANSACTION_REPEATABLE_READ);
+        // CockroachDB, with no lock: SERIALIZABLE aborts one of two claims that would overspend.
+        connection.setTransactionIsolation(Connection.TRANSACTION_SERIALIZABLE);
       }
+      // Worker-scoped concurrency is tracked in memory and needs no consistent DB snapshot, so a
+      // dequeue bounded only by that keeps the pool's level.
 
       try {
-        long maxTasks = Integer.MAX_VALUE;
-
-        // Both worker-scoped limits use the caller-supplied in-memory counts — no DB round trip.
-        if (limits.workerConcurrency() != null) {
-          if (localRunningCount > limits.workerConcurrency()) {
-            logger.warn(
-                "Local running workflows ({}) on queue {} exceeds the worker concurrency limit ({})",
-                localRunningCount,
-                queue.name(),
-                limits.workerConcurrency());
-          }
-          maxTasks =
-              Math.min(maxTasks, Math.max(0, limits.workerConcurrency() - localRunningCount));
-        }
-        if (limits.partitionWorkerConcurrency() != null) {
-          maxTasks =
-              Math.min(
-                  maxTasks,
-                  Math.max(0, limits.partitionWorkerConcurrency() - partitionLocalRunningCount));
-        }
-        if (maxTasks == 0) {
-          // Nothing claimable. End the transaction here rather than leaving it open for
-          // the pool to roll back on return.
+        if (useClaimLock
+            && !tryClaimLock(
+                connection,
+                AdvisoryLocks.queueClaimKey(
+                    ctx.schema(), queue.name(), crossPartitionBudget ? null : partition))) {
+          // Another worker is claiming from this scope, so it still has work; the next poll
+          // retries.
           connection.rollback();
-          return List.of();
+          return DequeueResult.stopped(StopReason.CLAIM_LOCK);
         }
 
         // Bound the claim by each limiter's remaining slots, so a backlogged queue locks and
@@ -104,6 +130,10 @@ public class QueuesDAO {
               Math.min(
                   maxTasks,
                   rateLimitRemaining(ctx, connection, queue.name(), limits.rateLimit(), null));
+          if (maxTasks == 0) {
+            connection.rollback();
+            return DequeueResult.stopped(StopReason.RATE_LIMIT);
+          }
         }
         if (limits.partitionRateLimit() != null) {
           maxTasks =
@@ -111,30 +141,33 @@ public class QueuesDAO {
                   maxTasks,
                   rateLimitRemaining(
                       ctx, connection, queue.name(), limits.partitionRateLimit(), partition));
-        }
-        if (maxTasks == 0) {
-          // Nothing claimable. End the transaction here rather than leaving it open for the pool
-          // to roll back, so the candidate SELECT's row locks are released at the return.
-          connection.rollback();
-          return List.of();
+          if (maxTasks == 0) {
+            connection.rollback();
+            return DequeueResult.stopped(StopReason.PARTITION_RATE_LIMIT);
+          }
         }
 
         // Concurrency at either shared scope still requires a DB query — other workers may be
         // running workflows too.
         if (limits.concurrency() != null) {
           int pending = pendingCount(ctx, connection, queue.name(), null);
-          if (pending > limits.concurrency()) {
+          if (limits.concurrency() > 0 && pending > limits.concurrency()) {
             logger.warn(
                 "Total pending workflows ({}) on queue {} exceeds the global concurrency limit ({})",
                 pending,
                 queue.name(),
                 limits.concurrency());
           }
-          maxTasks = Math.min(maxTasks, Math.max(0, limits.concurrency() - pending));
+          // In long: a stored limit near Integer.MIN_VALUE less the pending count would wrap.
+          maxTasks = Math.min(maxTasks, Math.max(0, (long) limits.concurrency() - pending));
+          if (maxTasks == 0) {
+            connection.rollback();
+            return DequeueResult.stopped(StopReason.CONCURRENCY);
+          }
         }
         if (limits.partitionConcurrency() != null) {
           int pending = pendingCount(ctx, connection, queue.name(), partition);
-          if (pending > limits.partitionConcurrency()) {
+          if (limits.partitionConcurrency() > 0 && pending > limits.partitionConcurrency()) {
             logger.warn(
                 "Total pending workflows ({}) on partition {} of queue {} exceeds the partition"
                     + " concurrency limit ({})",
@@ -143,11 +176,12 @@ public class QueuesDAO {
                 queue.name(),
                 limits.partitionConcurrency());
           }
-          maxTasks = Math.min(maxTasks, Math.max(0, limits.partitionConcurrency() - pending));
-        }
-        if (maxTasks == 0) {
-          connection.rollback();
-          return List.of();
+          maxTasks =
+              Math.min(maxTasks, Math.max(0, (long) limits.partitionConcurrency() - pending));
+          if (maxTasks == 0) {
+            connection.rollback();
+            return DequeueResult.stopped(StopReason.PARTITION_CONCURRENCY);
+          }
         }
 
         String versionClause = versionClause(ctx, connection, appVersion);
@@ -198,6 +232,7 @@ public class QueuesDAO {
             }
           }
         }
+        DebugTriggers.debugTriggerPoint(DebugTriggers.DEBUG_TRIGGER_FIND_AND_MARK_AFTER_SELECT);
 
         if (!dequeuedWorkflowIds.isEmpty()) {
           logger.debug(
@@ -273,10 +308,10 @@ public class QueuesDAO {
           connection.rollback();
         }
 
-        return updatedWorkflowIds;
+        return new DequeueResult(updatedWorkflowIds, null);
       } catch (Throwable t) {
-        // No path may leave the transaction open: it may hold FOR UPDATE locks on rows other
-        // executors are waiting to claim.
+        // No path may leave the transaction open: it may hold FOR UPDATE locks, or the claim lock,
+        // that other executors are waiting to claim under.
         try {
           connection.rollback();
         } catch (SQLException rollbackFailure) {
@@ -291,16 +326,32 @@ public class QueuesDAO {
   public static final int PARTITIONED_DEQUEUE_SWEEP_CAP = 8192;
 
   /**
-   * Claims the head workflow of every partition that has none running, in one transaction.
+   * The most partitions a batched sweep claims in one transaction, which bounds how many locks it
+   * holds at once, and for how long.
+   */
+  public static final int PARTITIONED_DEQUEUE_BATCH_SIZE = 64;
+
+  /**
+   * Claims the head workflow of every partition that has none running.
    *
    * <p>The per-partition sweep costs a transaction per partition per poll. This walks the distinct
    * partition keys with a recursive CTE -- a loose index scan, one seek per key -- so the cost
    * grows with the number of partitions, not with the depth of their backlog.
    *
+   * <p>The walk takes no lock. The partitions it finds are then claimed {@code batchSize} to a
+   * transaction. Each batch first takes an advisory lock on each of its partitions, leaving any
+   * that another sweep holds to that sweep or the next poll, and then picks the heads of the rest
+   * again under those locks. Without them, two sweeps that pick different heads of one idle
+   * partition -- different versions mid-deploy, or a higher-priority row enqueued between their
+   * reads -- would lock different rows and could both claim. On CockroachDB, which has no advisory
+   * locks to rely on, each batch runs at SERIALIZABLE instead.
+   *
    * @param maxTasks this worker's remaining budget, which bounds the claim alongside {@code
    *     sweepCap}
    * @param sweepCap the most heads one sweep claims; {@link #PARTITIONED_DEQUEUE_SWEEP_CAP} outside
    *     tests
+   * @param batchSize the most partitions one transaction claims; {@link
+   *     #PARTITIONED_DEQUEUE_BATCH_SIZE} outside tests
    * @param ownerXid the token the claim installs on every workflow it takes, which the executions
    *     it dispatches own them with
    * @return the claimed workflow IDs, ordered by partition key
@@ -313,6 +364,7 @@ public class QueuesDAO {
       String appVersion,
       long maxTasks,
       int sweepCap,
+      int batchSize,
       String ownerXid)
       throws SQLException {
     if (!queue.canBatchPartitionedDequeue()) {
@@ -329,189 +381,420 @@ public class QueuesDAO {
     // would hand every sweep to the same low keys and starve the high ones.
     String sweepOrder = sweepLimit < sweepCap ? "random()" : "partitions.pk ASC";
 
-    try (Connection connection = ctx.getConnection()) {
-      connection.setAutoCommit(false);
-      // Set rather than inherited, since a user-supplied pool may default to another level.
-      // Workers that pick the same head serialize on its row lock. Workers that pick different
-      // heads of one idle partition -- different versions mid-deploy, or a higher-priority row
-      // enqueued between their reads -- can both claim, and REPEATABLE READ would not stop that
-      // either, since the two claims write different rows. The per-partition dequeue has the same
-      // gap; only SERIALIZABLE would close it.
-      connection.setTransactionIsolation(Connection.TRANSACTION_READ_COMMITTED);
+    boolean usePartitionLocks = !ctx.isCockroach();
+    var claimedIds = new ArrayList<String>();
+    Connection connection = ctx.getConnection();
+    try {
+      claimPartitionHeads(
+          ctx,
+          connection,
+          queue,
+          executorId,
+          appVersion,
+          sweepLimit,
+          sweepOrder,
+          usePartitionLocks,
+          batchSize,
+          ownerXid,
+          claimedIds);
+    } catch (Throwable t) {
       try {
-        String versionClause = versionClause(ctx, connection, appVersion);
+        connection.close();
+      } catch (SQLException closeFailure) {
+        t.addSuppressed(closeFailure);
+      }
+      throw t;
+    }
+    try {
+      connection.close();
+    } catch (SQLException closeFailure) {
+      // The batches have committed, so their workflows are claimed whether or not the connection
+      // closes cleanly. Dropping the IDs would leave them PENDING with nothing dispatching them.
+      if (claimedIds.isEmpty()) {
+        throw closeFailure;
+      }
+      logger.warn(
+          "Closing the connection after claiming {} partition head(s) of queue {} failed",
+          claimedIds.size(),
+          queue.name(),
+          closeFailure);
+    }
+    return claimedIds;
+  }
 
-        var candidateQuery =
-            """
-            %5$s,
+  /**
+   * Walks the idle partitions and claims their heads in batches on {@code connection}, adding the
+   * IDs each committed batch claims to {@code claimedIds} as it commits. Throws only when no batch
+   * has committed; a failure after that ends the sweep with what it already claimed.
+   */
+  private static void claimPartitionHeads(
+      DbContext ctx,
+      Connection connection,
+      Queue queue,
+      String executorId,
+      String appVersion,
+      long sweepLimit,
+      String sweepOrder,
+      boolean usePartitionLocks,
+      int batchSize,
+      String ownerXid,
+      List<String> claimedIds)
+      throws SQLException {
+    connection.setAutoCommit(false);
+    // The walk only reads, and each batch below reads again under its locks.
+    connection.setTransactionIsolation(Connection.TRANSACTION_READ_COMMITTED);
+    String versionClause;
+    List<String> partitionKeys = new ArrayList<>();
+    try {
+      versionClause = versionClause(ctx, connection, appVersion);
+
+      var walkQuery =
+          """
+            %1$s,
             chosen AS (
               SELECT partitions.pk
               FROM partitions
               WHERE partitions.pk IS NOT NULL
-                -- Not scoped to this application: a partition running any owner's workflow is busy.
-                AND NOT EXISTS (
-                  SELECT 1
-                  FROM "%1$s".workflow_status
-                  WHERE queue_name = ? AND status = ?
-                    AND queue_partition_key IS NOT NULL
-                    AND queue_partition_key = partitions.pk)
+                AND %2$s
               ORDER BY %3$s
               LIMIT ?
             )
-            SELECT head.workflow_uuid
+            SELECT chosen.pk
             FROM chosen
-            -- LATERAL plans as a nested loop of top-1 probes; a correlated scalar subquery would
-            -- run as a slower per-row SubPlan.
-            JOIN LATERAL (
-              SELECT workflow_uuid
-              FROM "%1$s".workflow_status
-              WHERE queue_name = ? AND status = ?
-                AND queue_partition_key = chosen.pk
-                AND %4$s%2$s
-              -- workflow_uuid breaks created_at ties, so every worker picks the same head, and it
-              -- ends idx_workflow_status_partition_dequeue_v3, so this stays a pure index probe.
-              ORDER BY priority ASC, created_at ASC, workflow_uuid ASC
-              LIMIT 1
-            ) head ON TRUE
+            -- Only partitions with a head this worker may run. LATERAL plans as a nested loop of
+            -- top-1 probes; a correlated scalar subquery would run as a slower per-row SubPlan.
+            JOIN LATERAL (%4$s) head ON TRUE
             -- Which partitions to claim is settled above; this orders the claim and its dispatch.
             ORDER BY chosen.pk ASC
             """
-                .formatted(
-                    ctx.schema(),
-                    ctx.andAppScope(),
-                    sweepOrder,
-                    versionClause,
-                    partitionKeysCte(ctx));
+              .formatted(
+                  partitionKeysCte(ctx),
+                  noPending(ctx, "partitions.pk"),
+                  sweepOrder,
+                  headOf(ctx, "chosen.pk", versionClause));
 
-        List<String> candidateIds = new ArrayList<>();
-        try (var ps = connection.prepareStatement(candidateQuery)) {
-          int i = bindPartitionKeysCte(ctx, ps, 1, queue.name());
-          ps.setString(i++, queue.name());
-          ps.setString(i++, WorkflowState.PENDING.name());
-          ps.setLong(i++, sweepLimit);
-          ps.setString(i++, queue.name());
-          ps.setString(i++, WorkflowState.ENQUEUED.name());
-          ps.setString(i++, appVersion);
-          ctx.bindAppScope(ps, i);
-          try (ResultSet rs = ps.executeQuery()) {
-            while (rs.next()) {
-              candidateIds.add(rs.getString(1));
-            }
+      try (var ps = connection.prepareStatement(walkQuery)) {
+        int i = bindPartitionKeysCte(ctx, ps, 1, queue.name());
+        i = bindNoPending(ps, i, queue.name());
+        ps.setLong(i++, sweepLimit);
+        bindHeadOf(ctx, ps, i, queue.name(), appVersion);
+        try (ResultSet rs = ps.executeQuery()) {
+          while (rs.next()) {
+            partitionKeys.add(rs.getString(1));
           }
         }
-        if (candidateIds.isEmpty()) {
-          connection.rollback();
-          return List.of();
-        }
+      }
+      // It only read, so there is nothing to commit.
+      connection.rollback();
+    } catch (Throwable t) {
+      try {
+        connection.rollback();
+      } catch (SQLException rollbackFailure) {
+        t.addSuppressed(rollbackFailure);
+      }
+      throw t;
+    }
+    if (partitionKeys.isEmpty()) {
+      return;
+    }
 
-        // Re-check queue, partition and version alongside status, so a row moved to another queue
-        // since the candidate read is dropped rather than claimed from the wrong queue.
-        String claimGuard =
-            """
-            workflow_uuid = ANY(?)
-              AND status = ?
-              AND queue_name = ?
-              AND queue_partition_key IS NOT NULL
-              AND %s"""
-                    .formatted(versionClause)
-                + ctx.andAppScope();
-
-        // Lock the fixed candidate set. A LIMIT query's SKIP LOCKED could slide past a locked head
-        // to the row behind it, and admit a partition out of order.
-        Array candidateArray = connection.createArrayOf("text", candidateIds.toArray());
-        var lockedIds = new HashSet<String>();
-        try (var ps =
-            connection.prepareStatement(
-                """
-                SELECT workflow_uuid FROM "%s".workflow_status WHERE %s FOR UPDATE SKIP LOCKED
-                """
-                    .formatted(ctx.schema(), claimGuard))) {
-          ps.setArray(1, candidateArray);
-          ps.setString(2, WorkflowState.ENQUEUED.name());
-          ps.setString(3, queue.name());
-          ps.setString(4, appVersion);
-          ctx.bindAppScope(ps, 5);
-          try (ResultSet rs = ps.executeQuery()) {
-            while (rs.next()) {
-              lockedIds.add(rs.getString(1));
-            }
-          }
-        }
-        var claimIds = candidateIds.stream().filter(lockedIds::contains).toList();
-        if (claimIds.isEmpty()) {
-          connection.rollback();
-          return List.of();
-        }
-
-        String updateQuery =
-            """
-            UPDATE "%1$s".workflow_status
-            SET status = ?,
-                application_version = ?,
-                executor_id = ?,
-                -- The claim's token, as in the per-partition dequeue.
-                owner_xid = ?,
-                started_at_epoch_ms = %2$s,
-                updated_at = %2$s,
-                rate_limited = FALSE,
-                -- Count this dispatch against the dead-letter budget; no later write does it.
-                recovery_attempts = recovery_attempts + 1,
-                -- Claim it as it is taken, as the per-partition dequeue does.
-                application_name = COALESCE(application_name, ?),
-                -- The database's clock, as in the per-partition dequeue.
-                workflow_deadline_epoch_ms = CASE
-                    WHEN workflow_timeout_ms IS NOT NULL AND workflow_deadline_epoch_ms IS NULL
-                    THEN %4$s
-                    ELSE workflow_deadline_epoch_ms
-                END
-            WHERE %3$s
-            RETURNING workflow_uuid
-            """
-                .formatted(
-                    ctx.schema(),
-                    SystemDatabase.NOW_EPOCH_MS,
-                    claimGuard,
-                    SystemDatabase.deadlineEpochMs("workflow_timeout_ms"));
-
-        var flippedIds = new HashSet<String>();
-        try (var ps = connection.prepareStatement(updateQuery)) {
-          ps.setString(1, WorkflowState.PENDING.name());
-          ps.setString(2, appVersion);
-          ps.setString(3, executorId);
-          ps.setString(4, ownerXid);
-          ps.setString(5, ctx.appName());
-          ps.setArray(6, connection.createArrayOf("text", claimIds.toArray()));
-          ps.setString(7, WorkflowState.ENQUEUED.name());
-          ps.setString(8, queue.name());
-          ps.setString(9, appVersion);
-          ctx.bindAppScope(ps, 10);
-          try (ResultSet rs = ps.executeQuery()) {
-            while (rs.next()) {
-              flippedIds.add(rs.getString(1));
-            }
-          }
-        }
-
-        // As in the per-partition dequeue: a round that claims nothing rolls back rather than
+    if (!usePartitionLocks) {
+      // CockroachDB, without advisory locks: SERIALIZABLE aborts one of two sweeps that claim
+      // into the same partition.
+      connection.setTransactionIsolation(Connection.TRANSACTION_SERIALIZABLE);
+    }
+    // One short transaction per batch, so a sweep holds at most a batch's locks, and only while
+    // it claims that batch.
+    for (int start = 0; start < partitionKeys.size(); start += batchSize) {
+      var batch = partitionKeys.subList(start, Math.min(start + batchSize, partitionKeys.size()));
+      try {
+        var batchIds =
+            claimBatch(
+                ctx,
+                connection,
+                queue,
+                executorId,
+                appVersion,
+                versionClause,
+                ownerXid,
+                batch,
+                usePartitionLocks);
+        // As in the per-partition dequeue: a batch that claims nothing rolls back rather than
         // committing the row locks it took.
-        if (flippedIds.isEmpty()) {
+        if (batchIds.isEmpty()) {
           connection.rollback();
-          return List.of();
+        } else {
+          connection.commit();
         }
-        connection.commit();
-        var claimedIds = claimIds.stream().filter(flippedIds::contains).toList();
-        logger.debug(
-            "dequeued {} partition head(s) from {} queue", claimedIds.size(), queue.name());
-        return claimedIds;
+        claimedIds.addAll(batchIds);
       } catch (Throwable t) {
+        // No path may leave the transaction open: it holds partition locks and row locks other
+        // executors are waiting to claim under.
         try {
           connection.rollback();
         } catch (SQLException rollbackFailure) {
           t.addSuppressed(rollbackFailure);
         }
-        throw t;
+        if (claimedIds.isEmpty() || !(t instanceof Exception)) {
+          throw t;
+        }
+        // Earlier batches committed their claims, which must still reach dispatch; the next
+        // poll retries the rest.
+        logger.warn(
+            "Stopping a partitioned sweep of queue {} after {} claim(s)",
+            queue.name(),
+            claimedIds.size(),
+            t);
+        break;
       }
     }
+    if (!claimedIds.isEmpty()) {
+      logger.debug("dequeued {} partition head(s) from {} queue", claimedIds.size(), queue.name());
+    }
+  }
+
+  /**
+   * Claims the heads of {@code batch}'s partitions in the transaction open on {@code connection},
+   * and returns the IDs it marked PENDING, in partition key order. Leaves the transaction open for
+   * the caller to end.
+   */
+  private static List<String> claimBatch(
+      DbContext ctx,
+      Connection connection,
+      Queue queue,
+      String executorId,
+      String appVersion,
+      String versionClause,
+      String ownerXid,
+      List<String> batch,
+      boolean usePartitionLocks)
+      throws SQLException {
+    List<String> held = batch;
+    if (usePartitionLocks) {
+      DebugTriggers.debugTriggerPoint(DebugTriggers.DEBUG_TRIGGER_PARTITIONED_DEQUEUE_BEFORE_LOCKS);
+      // Partitions another sweep holds are left to it, or to the next poll.
+      held = lockPartitions(connection, ctx.schema(), queue.name(), batch);
+      if (held.isEmpty()) {
+        return List.of();
+      }
+    }
+
+    // Pick the heads again under the locks, so the previous holder's claims, and any head that has
+    // become visible since the walk, are seen.
+    var headQuery =
+        """
+        SELECT head.workflow_uuid
+        FROM unnest(CAST(? AS text[])) AS chosen(pk)
+        JOIN LATERAL (%s) head ON TRUE
+        WHERE %s
+        ORDER BY chosen.pk ASC
+        """
+            .formatted(headOf(ctx, "chosen.pk", versionClause), noPending(ctx, "chosen.pk"));
+    List<String> candidateIds = new ArrayList<>();
+    try (var ps = connection.prepareStatement(headQuery)) {
+      ps.setArray(1, connection.createArrayOf("text", held.toArray()));
+      int i = bindHeadOf(ctx, ps, 2, queue.name(), appVersion);
+      bindNoPending(ps, i, queue.name());
+      try (ResultSet rs = ps.executeQuery()) {
+        while (rs.next()) {
+          candidateIds.add(rs.getString(1));
+        }
+      }
+    }
+    if (candidateIds.isEmpty()) {
+      return List.of();
+    }
+    DebugTriggers.debugTriggerPoint(
+        DebugTriggers.DEBUG_TRIGGER_PARTITIONED_DEQUEUE_AFTER_CANDIDATES);
+
+    // Re-check queue, partition and version alongside status, so a row moved to another queue
+    // since the head read is dropped rather than claimed from the wrong queue.
+    String claimGuard =
+        """
+        workflow_uuid = ANY(?)
+          AND status = ?
+          AND queue_name = ?
+          AND queue_partition_key IS NOT NULL
+          AND %s"""
+                .formatted(versionClause)
+            + ctx.andAppScope();
+
+    // Lock the fixed candidate set. A LIMIT query's SKIP LOCKED could slide past a locked head
+    // to the row behind it, and admit a partition out of order.
+    Array candidateArray = connection.createArrayOf("text", candidateIds.toArray());
+    var lockedIds = new HashSet<String>();
+    try (var ps =
+        connection.prepareStatement(
+            """
+            SELECT workflow_uuid FROM "%s".workflow_status WHERE %s FOR UPDATE SKIP LOCKED
+            """
+                .formatted(ctx.schema(), claimGuard))) {
+      ps.setArray(1, candidateArray);
+      ps.setString(2, WorkflowState.ENQUEUED.name());
+      ps.setString(3, queue.name());
+      ps.setString(4, appVersion);
+      ctx.bindAppScope(ps, 5);
+      try (ResultSet rs = ps.executeQuery()) {
+        while (rs.next()) {
+          lockedIds.add(rs.getString(1));
+        }
+      }
+    }
+    var claimIds = candidateIds.stream().filter(lockedIds::contains).toList();
+    if (claimIds.isEmpty()) {
+      return List.of();
+    }
+
+    String updateQuery =
+        """
+        UPDATE "%1$s".workflow_status
+        SET status = ?,
+            application_version = ?,
+            executor_id = ?,
+            -- The claim's token, as in the per-partition dequeue.
+            owner_xid = ?,
+            started_at_epoch_ms = %2$s,
+            updated_at = %2$s,
+            rate_limited = FALSE,
+            -- Count this dispatch against the dead-letter budget; no later write does it.
+            recovery_attempts = recovery_attempts + 1,
+            -- Claim it as it is taken, as the per-partition dequeue does.
+            application_name = COALESCE(application_name, ?),
+            -- The database's clock, as in the per-partition dequeue.
+            workflow_deadline_epoch_ms = CASE
+                WHEN workflow_timeout_ms IS NOT NULL AND workflow_deadline_epoch_ms IS NULL
+                THEN %4$s
+                ELSE workflow_deadline_epoch_ms
+            END
+        WHERE %3$s
+        RETURNING workflow_uuid
+        """
+            .formatted(
+                ctx.schema(),
+                SystemDatabase.NOW_EPOCH_MS,
+                claimGuard,
+                SystemDatabase.deadlineEpochMs("workflow_timeout_ms"));
+
+    var flippedIds = new HashSet<String>();
+    try (var ps = connection.prepareStatement(updateQuery)) {
+      ps.setString(1, WorkflowState.PENDING.name());
+      ps.setString(2, appVersion);
+      ps.setString(3, executorId);
+      ps.setString(4, ownerXid);
+      ps.setString(5, ctx.appName());
+      ps.setArray(6, connection.createArrayOf("text", claimIds.toArray()));
+      ps.setString(7, WorkflowState.ENQUEUED.name());
+      ps.setString(8, queue.name());
+      ps.setString(9, appVersion);
+      ctx.bindAppScope(ps, 10);
+      try (ResultSet rs = ps.executeQuery()) {
+        while (rs.next()) {
+          flippedIds.add(rs.getString(1));
+        }
+      }
+    }
+
+    // Preserve partition order for dispatch.
+    return claimIds.stream().filter(flippedIds::contains).toList();
+  }
+
+  /**
+   * Takes {@code key}'s advisory lock for the open transaction, if no other transaction holds it.
+   *
+   * @return whether this transaction now holds it
+   */
+  private static boolean tryClaimLock(Connection connection, long key) throws SQLException {
+    try (var ps = connection.prepareStatement("SELECT pg_try_advisory_xact_lock(?)")) {
+      ps.setLong(1, key);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() && rs.getBoolean(1);
+      }
+    }
+  }
+
+  /**
+   * Takes the open transaction's advisory lock on each of {@code partitionKeys}, skipping any
+   * another transaction holds. Two-int keys, the queue and then the partition, so the locks of one
+   * queue's partitions never collide with another queue's.
+   *
+   * @return the partitions this transaction now holds
+   */
+  private static List<String> lockPartitions(
+      Connection connection, String schema, String queueName, List<String> partitionKeys)
+      throws SQLException {
+    var lockIds =
+        partitionKeys.stream().map(AdvisoryLocks::partitionClaimId).toArray(Integer[]::new);
+    try (var ps =
+        connection.prepareStatement(
+            """
+            SELECT coalesce(array_agg(p.pk), '{}')
+            FROM unnest(CAST(? AS text[]), CAST(? AS int4[])) AS p(pk, lock_id)
+            WHERE pg_try_advisory_xact_lock(CAST(? AS int4), p.lock_id)
+            """)) {
+      ps.setArray(1, connection.createArrayOf("text", partitionKeys.toArray()));
+      ps.setArray(2, connection.createArrayOf("int4", lockIds));
+      ps.setInt(3, AdvisoryLocks.partitionClaimQueueId(schema, queueName));
+      try (ResultSet rs = ps.executeQuery()) {
+        if (!rs.next()) {
+          return List.of();
+        }
+        var held = rs.getArray(1);
+        return held == null ? List.of() : List.of((String[]) held.getArray());
+      }
+    }
+  }
+
+  /**
+   * A partition's head: its first ENQUEUED workflow this worker may run, as a subquery for a
+   * LATERAL join on the partition key expression {@code pk}. Bind its parameters with {@link
+   * #bindHeadOf}.
+   */
+  private static String headOf(DbContext ctx, String pk, String versionClause) {
+    return """
+        SELECT workflow_uuid
+        FROM "%1$s".workflow_status
+        WHERE queue_name = ? AND status = ?
+          AND queue_partition_key = %2$s
+          AND %3$s%4$s
+        -- workflow_uuid breaks created_at ties, so every worker picks the same head, and it ends
+        -- idx_workflow_status_partition_dequeue_v3, so this stays a pure index probe.
+        ORDER BY priority ASC, created_at ASC, workflow_uuid ASC
+        LIMIT 1"""
+        .formatted(ctx.schema(), pk, versionClause, ctx.andAppScope());
+  }
+
+  /** Binds {@link #headOf}'s parameters from {@code index}, and returns the next free index. */
+  private static int bindHeadOf(
+      DbContext ctx, PreparedStatement ps, int index, String queueName, String appVersion)
+      throws SQLException {
+    ps.setString(index++, queueName);
+    ps.setString(index++, WorkflowState.ENQUEUED.name());
+    ps.setString(index++, appVersion);
+    return ctx.bindAppScope(ps, index);
+  }
+
+  /**
+   * A predicate that the partition named by the key expression {@code pk} has no PENDING workflow.
+   * Not scoped to this application: a partition running any owner's workflow is busy. Bind its
+   * parameters with {@link #bindNoPending}.
+   */
+  private static String noPending(DbContext ctx, String pk) {
+    return """
+        NOT EXISTS (
+          SELECT 1
+          FROM "%s".workflow_status
+          WHERE queue_name = ? AND status = ?
+            AND queue_partition_key IS NOT NULL
+            AND queue_partition_key = %s)"""
+        .formatted(ctx.schema(), pk);
+  }
+
+  /** Binds {@link #noPending}'s parameters from {@code index}, and returns the next free index. */
+  private static int bindNoPending(PreparedStatement ps, int index, String queueName)
+      throws SQLException {
+    ps.setString(index++, queueName);
+    ps.setString(index++, WorkflowState.PENDING.name());
+    return index;
   }
 
   /**
@@ -531,7 +814,8 @@ public class QueuesDAO {
   }
 
   /**
-   * Returns the given executors' PENDING workflows to their queues, and reports which rows moved.
+   * Returns the given executors' PENDING workflows to their queues, from {@code appVersion} only
+   * when it is not null, and reports which rows moved, by the executor they were taken from.
    *
    * <p>This is the whole of recovery. A workflow whose executor is gone goes back to ENQUEUED -- on
    * the internal queue if it never had one of its own -- and whichever executor next polls that
@@ -543,12 +827,15 @@ public class QueuesDAO {
    * <p>The internal queue has no concurrency limit, here as in every other SDK, so a workflow that
    * was never queued stays unthrottled by choice rather than by oversight.
    */
-  public static List<String> reenqueueForRecovery(
-      DbContext ctx, List<String> executorIds, String appVersion, String recoveryQueueName)
+  public static Map<String, List<String>> reenqueueForRecovery(
+      DbContext ctx,
+      List<String> executorIds,
+      @Nullable String appVersion,
+      String recoveryQueueName)
       throws SQLException {
 
     if (executorIds.isEmpty()) {
-      return List.of();
+      return Map.of();
     }
 
     final String sql =
@@ -563,29 +850,45 @@ public class QueuesDAO {
               queue_name = COALESCE(NULLIF(queue_name, ''), ?)
           WHERE status = ?
             AND executor_id = ANY(?)
-            AND application_version = ?
         """
                 .formatted(ctx.schema(), SystemDatabase.NOW_EPOCH_MS)
+            + (appVersion == null ? "" : " AND application_version = ?")
             + ctx.andAppScope()
-            + " RETURNING workflow_uuid";
+            + " RETURNING workflow_uuid, executor_id";
 
     try (Connection connection = ctx.getConnection();
         PreparedStatement stmt = connection.prepareStatement(sql)) {
       Array executorIdArray = connection.createArrayOf("text", executorIds.toArray());
-      stmt.setString(1, WorkflowState.ENQUEUED.name());
-      stmt.setString(2, recoveryQueueName);
-      stmt.setString(3, WorkflowState.PENDING.name());
-      stmt.setArray(4, executorIdArray);
-      stmt.setString(5, appVersion);
-      ctx.bindAppScope(stmt, 6);
+      int index = 1;
+      stmt.setString(index++, WorkflowState.ENQUEUED.name());
+      stmt.setString(index++, recoveryQueueName);
+      stmt.setString(index++, WorkflowState.PENDING.name());
+      stmt.setArray(index++, executorIdArray);
+      if (appVersion != null) {
+        stmt.setString(index++, appVersion);
+      }
+      ctx.bindAppScope(stmt, index);
 
-      var workflowIds = new ArrayList<String>();
+      var byExecutor = new LinkedHashMap<String, List<String>>();
       try (ResultSet rs = stmt.executeQuery()) {
         while (rs.next()) {
-          workflowIds.add(rs.getString("workflow_uuid"));
+          byExecutor
+              .computeIfAbsent(rs.getString("executor_id"), k -> new ArrayList<>())
+              .add(rs.getString("workflow_uuid"));
         }
       }
-      return workflowIds;
+      return byExecutor;
+    }
+  }
+
+  /**
+   * How many of this queue's workflows are running across every executor, counted as the dequeue
+   * counts them against the queue-wide concurrency limit.
+   */
+  public static int countPendingQueueWorkflows(DbContext ctx, String queueName)
+      throws SQLException {
+    try (Connection connection = ctx.getConnection()) {
+      return pendingCount(ctx, connection, queueName, null);
     }
   }
 
@@ -665,7 +968,7 @@ public class QueuesDAO {
       @Nullable String applicationName)
       throws SQLException {
     Queue queue = queueFromOptions(name, options);
-    // The rules the constructor cannot apply, because it is also the read path.
+    // The constructor checks no limits, because it is also the read path.
     queue.validateForRegistration();
     var requestedOwner = applicationName != null ? applicationName : ctx.appName();
     final String insertSql =
@@ -733,6 +1036,12 @@ public class QueuesDAO {
       Queue.RateLimit rateLimit,
       @Nullable String partitionKey)
       throws SQLException {
+    // No write stores either of these, but a row is loaded as it stands. A max of 0 or less leaves
+    // no room, whatever the window. A period of 0 or less counts no earlier starts, so each poll
+    // may start up to the max.
+    if (rateLimit.limit() <= 0) {
+      return 0;
+    }
     var sql =
         """
         SELECT COUNT(*)
@@ -1036,8 +1345,8 @@ public class QueuesDAO {
   }
 
   /**
-   * The queue a partial update would produce, built through the {@link Queue} constructor so it is
-   * checked by the same rules that reading the row back would apply.
+   * The queue a partial update would produce, as a whole row, so that {@link
+   * Queue#validateForRegistration} can check rules that span fields the update did not all supply.
    */
   @SuppressWarnings("removal") // reads the legacy partitionQueue option verbatim
   private static Queue applyUpdate(Queue current, QueueOptions update) {
@@ -1167,6 +1476,16 @@ public class QueuesDAO {
         pollingIntervalSec != null
             ? Duration.ofMillis((long) (pollingIntervalSec * 1000))
             : Queue.DEFAULT_POLLING_INTERVAL;
+    // Writes refuse a non-positive interval, but a row is loaded as stored, and polling on one
+    // would spin: read it as unset.
+    if (pollingInterval.isNegative() || pollingInterval.isZero()) {
+      pollingInterval = Queue.DEFAULT_POLLING_INTERVAL;
+    }
+    // Built without validation, as the row stands, and refusing to load it would hide the queue
+    // from listQueues and leave its listener polling on stale configuration. Every dequeue path
+    // gives a limit no write would accept a defined meaning: a concurrency limit or rate-limit max
+    // of 0 or less, at any scope, leaves no room, and a rate-limit period of 0 or less allows up to
+    // the max per poll (see rateLimitRemaining).
     return new Queue(
         name,
         concurrency,

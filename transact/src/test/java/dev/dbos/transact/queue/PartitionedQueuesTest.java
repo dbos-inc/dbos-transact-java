@@ -7,12 +7,14 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import dev.dbos.transact.Constants;
 import dev.dbos.transact.DBOS;
 import dev.dbos.transact.DBOSTestAccess;
 import dev.dbos.transact.EnqueueOptions;
 import dev.dbos.transact.StartWorkflowOptions;
 import dev.dbos.transact.config.DBOSConfig;
 import dev.dbos.transact.context.DBOSContext;
+import dev.dbos.transact.exceptions.DBOSQueueDuplicatedException;
 import dev.dbos.transact.utils.DBUtils;
 import dev.dbos.transact.utils.PgContainer;
 import dev.dbos.transact.workflow.QueueName;
@@ -24,6 +26,7 @@ import java.time.Duration;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import com.zaxxer.hikari.HikariDataSource;
@@ -136,22 +139,39 @@ public class PartitionedQueuesTest {
         dbos.startWorkflow(() -> proxy.regularWorkflow(), options.withWorkflowId(wfid));
     var regHandle2 = dbos.startWorkflow(() -> proxy.regularWorkflow(), options);
 
-    // Verify that the blocked workflow starts and is PENDING while the regular workflows remain
-    // ENQUEUED.
-    impl.startLatch.await();
-    assertEquals(WorkflowState.PENDING, blockedHandle.getStatus().status());
-    assertEquals(WorkflowState.ENQUEUED, regHandle1.getStatus().status());
-    assertEquals(WorkflowState.ENQUEUED, regHandle2.getStatus().status());
+    try {
+      // Verify that the blocked workflow starts and is PENDING while the regular workflows remain
+      // ENQUEUED.
+      impl.startLatch.await();
+      assertEquals(WorkflowState.PENDING, blockedHandle.getStatus().status());
+      assertEquals(WorkflowState.ENQUEUED, regHandle1.getStatus().status());
+      assertEquals(WorkflowState.ENQUEUED, regHandle2.getStatus().status());
 
-    // Resume a regular workflow. Verify it completes.
-    dbos.resumeWorkflow(wfid);
-    assertEquals(42, regHandle1.getResult());
-    assertEquals(WorkflowState.SUCCESS, regHandle1.getStatus().status());
+      // Resuming without a queue leaves the workflow waiting on its own queue and partition.
+      dbos.resumeWorkflow(wfid);
+      var status = regHandle1.getStatus();
+      assertEquals(WorkflowState.ENQUEUED, status.status());
+      assertEquals(queue, status.queueName());
+      assertEquals("key", status.queuePartitionKey());
 
-    // Complete the blocked workflow. Verify the second regular workflow also completes.
-    impl.blockingLatch.countDown();
+      // Resuming onto the internal queue starts it immediately, bypassing its queue.
+      dbos.resumeWorkflow(wfid, Constants.DBOS_INTERNAL_QUEUE);
+      assertEquals(42, regHandle1.getResult());
+      assertEquals(WorkflowState.SUCCESS, regHandle1.getStatus().status());
+
+      // A new partition key alone moves a workflow out of the busy partition, still on its queue.
+      dbos.resumeWorkflow(regHandle2.workflowId(), null, "other");
+      var moved = regHandle2.getStatus();
+      assertEquals(queue, moved.queueName());
+      assertEquals("other", moved.queuePartitionKey());
+      assertEquals(42, regHandle2.getResult());
+      assertEquals(WorkflowState.PENDING, blockedHandle.getStatus().status());
+    } finally {
+      impl.blockingLatch.countDown();
+    }
+
+    // The blocked workflow completes.
     assertEquals(13, blockedHandle.getResult());
-    assertEquals(42, regHandle2.getResult());
 
     assertTrue(DBUtils.queueEntriesCleanedUp(dataSource));
   }
@@ -212,13 +232,6 @@ public class PartitionedQueuesTest {
             dbos.startWorkflow(
                 () -> proxy.normalWorkflow(), new StartWorkflowOptions().withQueue(queue)));
 
-    // Deduplication is not supported for partitioned queues
-    assertThrows(
-        IllegalArgumentException.class,
-        () ->
-            dbos.startWorkflow(
-                () -> proxy.normalWorkflow(), options.withDeduplicationId("dedupe")));
-
     // You can only enqueue with a partition key on a partitioned queue
     assertThrows(
         IllegalArgumentException.class,
@@ -253,24 +266,6 @@ public class PartitionedQueuesTest {
     dbos.launch();
     dbos.registerQueue(queue, new QueueOptions().andPartitionQueue(true));
     var options = new StartWorkflowOptions().withQueue(queue);
-    assertThrows(
-        IllegalArgumentException.class,
-        () -> dbos.startWorkflow(() -> proxy.normalWorkflow(), options));
-  }
-
-  @Test
-  public void testPartitionKeyWithDeduplicationID() throws Exception {
-    String queue = "partitioned-queue";
-    var impl = new PartitionsTestServiceImpl();
-    var proxy = dbos.registerProxy(PartitionsTestService.class, impl);
-    dbos.launch();
-    dbos.registerQueue(queue, new QueueOptions().andPartitionQueue(true));
-
-    var options =
-        new StartWorkflowOptions()
-            .withQueue(queue)
-            .withQueuePartitionKey("partition-1")
-            .withDeduplicationId("dedupe");
     assertThrows(
         IllegalArgumentException.class,
         () -> dbos.startWorkflow(() -> proxy.normalWorkflow(), options));
@@ -393,6 +388,67 @@ public class PartitionedQueuesTest {
   }
 
   /**
+   * A deduplication ID spans every partition of its queue: while one workflow holds it, the same ID
+   * is refused on any partition, through the runtime, by name and by proxy, and the client alike,
+   * until that workflow finishes. Putting the partition key into the ID scopes it to one partition.
+   */
+  @Test
+  public void testDeduplicationSpansPartitions() throws Exception {
+    String queue = "dedup-partitioned-queue";
+    var impl = new PartitionsTestServiceImpl();
+    var proxy = dbos.registerProxy(PartitionsTestService.class, impl);
+    dbos.launch();
+    dbos.registerQueue(queue, new QueueOptions().withPartitionConcurrency(1));
+
+    var dedupId = "partition-dedup-key";
+    var onA =
+        new StartWorkflowOptions()
+            .withQueue(queue)
+            .withQueuePartitionKey("a")
+            .withDeduplicationId(dedupId);
+    var holder = dbos.startWorkflow(() -> proxy.blockedWorkflow(), onA);
+    assertTrue(impl.waitingLatch.await(10, TimeUnit.SECONDS), "the holder never started");
+    var held = holder.getStatus();
+    assertEquals("a", held.queuePartitionKey());
+    assertEquals(dedupId, held.deduplicationId());
+
+    var onB =
+        new EnqueueOptions(
+                "normalWorkflow",
+                "dev.dbos.transact.queue.PartitionsTestServiceImpl",
+                QueueName.of(queue))
+            .withQueuePartitionKey("b")
+            .withDeduplicationId(dedupId);
+
+    // Held while it runs, on its own partition and on any other.
+    assertThrows(
+        DBOSQueueDuplicatedException.class,
+        () -> dbos.startWorkflow(() -> proxy.normalWorkflow(), onA));
+    assertThrows(
+        DBOSQueueDuplicatedException.class,
+        () -> dbos.startWorkflow(() -> proxy.normalWorkflow(), onA.withQueuePartitionKey("b")));
+    assertThrows(DBOSQueueDuplicatedException.class, () -> dbos.enqueueWorkflow(onB, null));
+
+    try (var client = pgContainer.dbosClient()) {
+      assertThrows(DBOSQueueDuplicatedException.class, () -> client.enqueueWorkflow(onB, null));
+
+      // Scoped to partition b by the caller, the ID no longer collides with a's.
+      var scoped = client.enqueueWorkflow(onB.withDeduplicationId("b:" + dedupId), null);
+      assertEquals(scoped.workflowId(), scoped.getResult());
+    }
+
+    // Released once the holder finishes, on every partition.
+    impl.blockingLatch.countDown();
+    assertEquals(holder.workflowId(), holder.getResult());
+    var afterOnB = dbos.startWorkflow(() -> proxy.normalWorkflow(), onA.withQueuePartitionKey("b"));
+    assertEquals(afterOnB.workflowId(), afterOnB.getResult());
+    var finished = afterOnB.getStatus();
+    assertEquals("b", finished.queuePartitionKey());
+    assertNull(finished.deduplicationId(), "a finished workflow releases its ID");
+    assertTrue(DBUtils.queueEntriesCleanedUp(dataSource));
+  }
+
+  /**
    * The two scopes bind at once: partitionConcurrency would let one workflow per partition run, but
    * the queue-wide concurrency caps the whole queue below that.
    */
@@ -490,28 +546,67 @@ public class PartitionedQueuesTest {
   }
 
   /**
-   * partitionQueue and the per-partition limits are two ways to ask for the same thing, so setting
-   * both is redundant rather than contradictory: the flag only ever asked for partitioning, which
-   * the limits already say, and its legacy enforcement is defined as the case where no
-   * per-partition limit is set.
+   * partitionQueue and the per-partition limits are two ways to ask for partitioning, and they
+   * disagree about what the queue-wide limits mean: under the flag alone those apply per partition.
+   * So a registration may use only one of them, whichever per-partition limit it sets.
    */
   @Test
-  public void testPartitionQueueAlongsidePartitionLimitsResolves() throws Exception {
-    String queue = "redundant-flag-queue";
+  public void testPartitionQueueAlongsidePartitionLimitsIsRefused() throws Exception {
     dbos.launch();
+
+    var withLimits =
+        List.of(
+            new QueueOptions().withPartitionConcurrency(2),
+            new QueueOptions().withPartitionWorkerConcurrency(2),
+            new QueueOptions().withPartitionRateLimit(5, Duration.ofSeconds(1)));
+    for (int i = 0; i < withLimits.size(); i++) {
+      String queue = "redundant-flag-queue-" + i;
+      var options = withLimits.get(i).withConcurrency(10).andPartitionQueue(true);
+      var ex =
+          assertThrows(IllegalArgumentException.class, () -> dbos.registerQueue(queue, options));
+      assertTrue(ex.getMessage().contains("set only one of them"), ex.getMessage());
+      assertTrue(ex.getMessage().contains(queue), ex.getMessage());
+      assertTrue(dbos.findQueue(queue).isEmpty());
+    }
+
+    // Each on its own still registers.
     dbos.registerQueue(
-        queue,
-        new QueueOptions().withConcurrency(10).andPartitionQueue(true).withPartitionConcurrency(2));
+        "flag-only-queue", new QueueOptions().withConcurrency(4).andPartitionQueue(true));
+    assertTrue(dbos.findQueue("flag-only-queue").orElseThrow().isLegacyPartitioned());
+    dbos.registerQueue("limits-only-queue", new QueueOptions().withPartitionConcurrency(2));
+    var limitsOnly = dbos.findQueue("limits-only-queue").orElseThrow();
+    assertTrue(limitsOnly.isPartitioned());
+    assertFalse(limitsOnly.isLegacyPartitioned());
 
-    var q = dbos.findQueue(queue).orElseThrow();
-    assertTrue(q.isPartitioned());
-    assertTrue(q.hasPartitionLimits());
-    // The explicit limits win, so this is not the legacy mode however the flag was set.
-    assertFalse(q.isLegacyPartitioned());
+    // The flag set to false asks for nothing, so it may accompany a per-partition limit.
+    dbos.registerQueue(
+        "flag-false-queue",
+        new QueueOptions().andPartitionQueue(false).withPartitionConcurrency(2));
+    assertEquals(2, dbos.findQueue("flag-false-queue").orElseThrow().partitionConcurrency());
+  }
 
-    var limits = q.resolveLimits();
-    assertEquals(10, limits.concurrency());
-    assertEquals(2, limits.partitionConcurrency());
+  /**
+   * An update that sets partitionQueue together with a per-partition limit is refused as a
+   * registration would be, and leaves the queue as it was.
+   */
+  @Test
+  public void testUpdateSettingPartitionQueueAndPartitionLimitIsRefused() throws Exception {
+    String queue = "update-flag-and-limit-queue";
+    dbos.launch();
+    dbos.registerQueue(queue, new QueueOptions().withConcurrency(10));
+
+    var ex =
+        assertThrows(
+            IllegalArgumentException.class,
+            () ->
+                dbos.updateQueue(
+                    queue, new QueueOptions().andPartitionQueue(true).withPartitionConcurrency(2)));
+    assertTrue(ex.getMessage().contains("set only one of them"), ex.getMessage());
+
+    var unchanged = dbos.findQueue(queue).orElseThrow();
+    assertEquals(10, unchanged.concurrency());
+    assertNull(unchanged.partitionConcurrency());
+    assertFalse(unchanged.isPartitioned());
   }
 
   /**

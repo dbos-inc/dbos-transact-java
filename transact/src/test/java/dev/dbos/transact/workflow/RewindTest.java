@@ -13,8 +13,10 @@ import dev.dbos.transact.StartWorkflowOptions;
 import dev.dbos.transact.config.DBOSConfig;
 import dev.dbos.transact.context.WorkflowOptions;
 import dev.dbos.transact.exceptions.DBOSNonExistentWorkflowException;
+import dev.dbos.transact.internal.DBOSEnterpriseEngine;
 import dev.dbos.transact.internal.StepCheckpointStore;
 import dev.dbos.transact.json.SerializationUtil;
+import dev.dbos.transact.spi.WorkflowRewind;
 import dev.dbos.transact.txstep.JdbcStepFactory;
 import dev.dbos.transact.utils.DBUtils;
 import dev.dbos.transact.utils.DBUtils.EventHistoryRow;
@@ -454,18 +456,47 @@ public class RewindTest {
     assertEquals("rewind_partitioned", status.queueName());
     assertEquals("repaired", status.queuePartitionKey());
 
-    // Omitting the key clears it; omitting the queue falls back to the internal queue.
+    // Omitting both keeps the queue and the partition the workflow was on.
     dbos.rewindWorkflow(workflowId, 0);
     assertEquals(3, dbos.retrieveWorkflow(workflowId).getResult());
     status = dbos.retrieveWorkflow(workflowId).getStatus();
-    assertEquals(Constants.DBOS_INTERNAL_QUEUE, status.queueName());
-    assertNull(status.queuePartitionKey());
+    assertEquals("rewind_partitioned", status.queueName());
+    assertEquals("repaired", status.queuePartitionKey());
+
+    // A partition key alone moves the workflow to that partition of the queue it was on.
+    dbos.rewindWorkflow(workflowId, 0, new RewindOptions().withQueuePartitionKey("other"));
+    assertEquals(4, dbos.retrieveWorkflow(workflowId).getResult());
+    status = dbos.retrieveWorkflow(workflowId).getStatus();
+    assertEquals("rewind_partitioned", status.queueName());
+    assertEquals("other", status.queuePartitionKey());
 
     // A partition key needs a partitioned queue, and nothing is written when it is refused.
     assertThrows(
         IllegalArgumentException.class,
-        () -> dbos.rewindWorkflow(workflowId, 0, new RewindOptions().withQueuePartitionKey("pk")));
+        () ->
+            dbos.rewindWorkflow(
+                workflowId,
+                0,
+                new RewindOptions()
+                    .withQueue(Constants.DBOS_INTERNAL_QUEUE)
+                    .withQueuePartitionKey("pk")));
     assertEquals(WorkflowState.SUCCESS, dbos.retrieveWorkflow(workflowId).getStatus().status());
+    assertEquals("rewind_partitioned", dbos.retrieveWorkflow(workflowId).getStatus().queueName());
+
+    // Naming the queue without a key keeps the workflow's partition.
+    dbos.rewindWorkflow(workflowId, 0, new RewindOptions().withQueue("rewind_partitioned"));
+    assertEquals(5, dbos.retrieveWorkflow(workflowId).getResult());
+    status = dbos.retrieveWorkflow(workflowId).getStatus();
+    assertEquals("rewind_partitioned", status.queueName());
+    assertEquals("other", status.queuePartitionKey());
+
+    // So does naming another queue without one: a key changes only when one is given.
+    dbos.rewindWorkflow(
+        workflowId, 0, new RewindOptions().withQueue(Constants.DBOS_INTERNAL_QUEUE));
+    assertEquals(6, dbos.retrieveWorkflow(workflowId).getResult());
+    status = dbos.retrieveWorkflow(workflowId).getStatus();
+    assertEquals(Constants.DBOS_INTERNAL_QUEUE, status.queueName());
+    assertEquals("other", status.queuePartitionKey());
   }
 
   @Test
@@ -638,7 +669,7 @@ public class RewindTest {
     // run the target again or be refused, because the first left it ENQUEUED.
     DBUtils.setWorkflowState(dataSource, repairerId, WorkflowState.PENDING.name());
     var executor = DBOSTestAccess.getDbosExecutor(dbos);
-    var recovered = executor.recoverPendingWorkflows(List.of(executor.executorId()));
+    var recovered = executor.recoverPendingWorkflows(List.of(executor.executorId()), null);
     assertTrue(recovered.contains(repairerId), "repairer was not recovered");
     assertEquals(2, dbos.retrieveWorkflow(repairerId).getResult());
 
@@ -662,7 +693,7 @@ public class RewindTest {
     // That step's checkpoint is what keeps a recovered caller from rewinding the target again.
     DBUtils.setWorkflowState(dataSource, callerId, WorkflowState.PENDING.name());
     var executor = DBOSTestAccess.getDbosExecutor(dbos);
-    var recovered = executor.recoverPendingWorkflows(List.of(executor.executorId()));
+    var recovered = executor.recoverPendingWorkflows(List.of(executor.executorId()), null);
     assertTrue(recovered.contains(callerId), "caller was not recovered");
     assertEquals(targetId, dbos.retrieveWorkflow(callerId).getResult());
     assertEquals(2, impl.runsOf("stepRewinder"));
@@ -729,6 +760,58 @@ public class RewindTest {
 
     impl.txReleased.countDown();
     handle.getResult();
+  }
+
+  @Test
+  public void batchRewindChecksEveryWorkflowBeforeDroppingCheckpoints() throws Exception {
+    var engine =
+        new DBOSEnterpriseEngine(
+            DBOSTestAccess.getDbosExecutor(dbos), DBOSTestAccess.getSystemDatabase(dbos));
+    // The batch goes in workflow ID order, so the finished workflow comes first.
+    var finishedId = "a-" + UUID.randomUUID();
+    var unfinishedId = "z-" + UUID.randomUUID();
+    try (var o = new WorkflowOptions(finishedId).setContext()) {
+      sneaky(() -> proxy.txWriter("finished"));
+    }
+    try (var o = new WorkflowOptions(unfinishedId).setContext()) {
+      sneaky(() -> proxy.txWriter("unfinished"));
+    }
+    DBUtils.setWorkflowState(dataSource, unfinishedId, WorkflowState.PENDING.name());
+
+    var refused =
+        assertThrows(
+            IllegalStateException.class,
+            () ->
+                engine.rewindWorkflows(
+                    List.of(new WorkflowRewind(finishedId, 0), new WorkflowRewind(unfinishedId, 0)),
+                    new RewindOptions()));
+    assertTrue(
+        refused.getMessage().startsWith("Cannot rewind " + unfinishedId), refused.getMessage());
+    assertEquals(List.of(0, 2), txCheckpoints("rewind_first", finishedId));
+    assertEquals(List.of(1, 3), txCheckpoints("rewind_second", finishedId));
+    assertEquals(List.of(0, 2), txCheckpoints("rewind_first", unfinishedId));
+
+    var missingId = "z-" + UUID.randomUUID();
+    assertThrows(
+        DBOSNonExistentWorkflowException.class,
+        () ->
+            engine.rewindWorkflows(
+                List.of(new WorkflowRewind(finishedId, 0), new WorkflowRewind(missingId, 0)),
+                new RewindOptions()));
+    assertEquals(List.of(0, 2), txCheckpoints("rewind_first", finishedId));
+    assertEquals(List.of(1, 3), txCheckpoints("rewind_second", finishedId));
+
+    // Once both are finished, the batch drops their checkpoints, so each transaction runs again
+    // rather than replaying its checkpoint.
+    DBUtils.setWorkflowState(dataSource, unfinishedId, WorkflowState.ERROR.name());
+    engine.rewindWorkflows(
+        List.of(new WorkflowRewind(finishedId, 0), new WorkflowRewind(unfinishedId, 0)),
+        new RewindOptions());
+    assertEquals(2, dbos.retrieveWorkflow(finishedId).getResult());
+    assertEquals(2, dbos.retrieveWorkflow(unfinishedId).getResult());
+    assertEquals(
+        List.of("a", "a", "a", "a", "b", "b", "b", "b", "c", "c", "c", "c", "d", "d", "d", "d"),
+        tableRows());
   }
 
   @FunctionalInterface

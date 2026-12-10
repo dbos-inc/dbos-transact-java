@@ -9,6 +9,7 @@ import static dev.dbos.transact.internal.Validation.validateAttributes;
 import dev.dbos.transact.workflow.QueueName;
 import dev.dbos.transact.workflow.SerializationStrategy;
 import dev.dbos.transact.workflow.Timeout;
+import dev.dbos.transact.workflow.WorkflowIdReusePolicy;
 
 import java.time.Duration;
 import java.time.Instant;
@@ -60,7 +61,8 @@ import org.jspecify.annotations.Nullable;
  * @param deadline The absolute time by which the workflow must start or complete. Optional. A
  *     timeout or deadline given here replaces both the timeout and the deadline set with {@code
  *     WorkflowOptions}. Deprecated for removal: set a timeout instead.
- * @param deduplicationId An optional ID to prevent duplicate enqueued workflows. Optional.
+ * @param deduplicationId An optional ID to prevent duplicate enqueued workflows, across every
+ *     partition of the queue. Optional.
  * @param priority The priority to assign; lower values are dequeued first, and the default is 0.
  *     Must not be negative. Optional.
  * @param queuePartitionKey The partition key for distributing workflows across queue partitions.
@@ -75,6 +77,10 @@ import org.jspecify.annotations.Nullable;
  * @param applicationName The application that owns the enqueued workflow, and whose executors
  *     therefore dequeue and run it. Optional; defaults to the enqueueing application. Set it to
  *     enqueue work for a peer sharing this system database.
+ * @param workflowIdReusePolicy What to do when a workflow with {@code workflowId} already exists,
+ *     whatever its status: attach to it ({@link WorkflowIdReusePolicy#RETURN_EXISTING}, the
+ *     default) or refuse with {@link dev.dbos.transact.exceptions.DBOSWorkflowIdInUseException}
+ *     ({@link WorkflowIdReusePolicy#REJECT}). May be null.
  */
 public record EnqueueOptions(
     @NonNull String workflowName,
@@ -94,7 +100,8 @@ public record EnqueueOptions(
     @Nullable String assumedRole,
     @Nullable List<String> authenticatedRoles,
     @Nullable Map<String, Object> attributes,
-    @Nullable String applicationName) {
+    @Nullable String applicationName,
+    @Nullable WorkflowIdReusePolicy workflowIdReusePolicy) {
 
   public EnqueueOptions {
     Objects.requireNonNull(workflowName, "workflowName must not be null");
@@ -234,6 +241,7 @@ public record EnqueueOptions(
         null,
         null,
         null,
+        null,
         null);
   }
 
@@ -263,7 +271,8 @@ public record EnqueueOptions(
         this.assumedRole,
         this.authenticatedRoles,
         this.attributes,
-        this.applicationName);
+        this.applicationName,
+        this.workflowIdReusePolicy);
   }
 
   /**
@@ -294,7 +303,8 @@ public record EnqueueOptions(
         this.assumedRole,
         this.authenticatedRoles,
         this.attributes,
-        this.applicationName);
+        this.applicationName,
+        this.workflowIdReusePolicy);
   }
 
   /**
@@ -324,7 +334,8 @@ public record EnqueueOptions(
         this.assumedRole,
         this.authenticatedRoles,
         this.attributes,
-        this.applicationName);
+        this.applicationName,
+        this.workflowIdReusePolicy);
   }
 
   /**
@@ -400,12 +411,20 @@ public record EnqueueOptions(
         this.assumedRole,
         this.authenticatedRoles,
         this.attributes,
-        this.applicationName);
+        this.applicationName,
+        this.workflowIdReusePolicy);
   }
 
   /**
    * Specify a queue deduplication ID for the workflow to be enqueued. Queue requests with the same
    * deduplication ID will be rejected.
+   *
+   * <p>Deduplication spans the whole queue, across its partitions: while a workflow enqueued with
+   * this ID is delayed, enqueued or running, another enqueue with the same ID is refused with
+   * {@link dev.dbos.transact.exceptions.DBOSQueueDuplicatedException}, whatever its partition key.
+   * The ID is released when that workflow completes, fails or is cancelled, or is resumed or
+   * rewound. To deduplicate within one partition, include the partition key in the ID, such as
+   * {@code "<partition>:<key>"}.
    *
    * @param deduplicationId Queue deduplication ID
    * @return New `EnqueueOptions` with the deduplication ID set
@@ -429,7 +448,8 @@ public record EnqueueOptions(
         this.assumedRole,
         this.authenticatedRoles,
         this.attributes,
-        this.applicationName);
+        this.applicationName,
+        this.workflowIdReusePolicy);
   }
 
   /**
@@ -457,13 +477,15 @@ public record EnqueueOptions(
         this.assumedRole,
         this.authenticatedRoles,
         this.attributes,
-        this.applicationName);
+        this.applicationName,
+        this.workflowIdReusePolicy);
   }
 
   /**
    * Creates a new EnqueueOptions instance with the specified queue partition key. The partition key
    * is used to determine which partition of the queue the workflow should be enqueued to, allowing
-   * for better load distribution and ordering guarantees.
+   * for better load distribution and ordering guarantees. A deduplication ID still applies across
+   * every partition of the queue; see {@link #withDeduplicationId(String)}.
    *
    * @param partitionKey the partition key to use for queue partitioning, can be null
    * @return a new EnqueueOptions instance with the specified partition key
@@ -487,7 +509,8 @@ public record EnqueueOptions(
         this.assumedRole,
         this.authenticatedRoles,
         this.attributes,
-        this.applicationName);
+        this.applicationName,
+        this.workflowIdReusePolicy);
   }
 
   /**
@@ -516,7 +539,8 @@ public record EnqueueOptions(
         this.assumedRole,
         this.authenticatedRoles,
         this.attributes,
-        this.applicationName);
+        this.applicationName,
+        this.workflowIdReusePolicy);
   }
 
   /**
@@ -546,7 +570,8 @@ public record EnqueueOptions(
         this.assumedRole,
         this.authenticatedRoles,
         this.attributes,
-        this.applicationName);
+        this.applicationName,
+        this.workflowIdReusePolicy);
   }
 
   /**
@@ -574,7 +599,8 @@ public record EnqueueOptions(
         this.assumedRole,
         this.authenticatedRoles,
         this.attributes,
-        this.applicationName);
+        this.applicationName,
+        this.workflowIdReusePolicy);
   }
 
   /**
@@ -602,7 +628,8 @@ public record EnqueueOptions(
         assumedRole,
         this.authenticatedRoles,
         this.attributes,
-        this.applicationName);
+        this.applicationName,
+        this.workflowIdReusePolicy);
   }
 
   /**
@@ -630,7 +657,8 @@ public record EnqueueOptions(
         this.assumedRole,
         authenticatedRoles != null ? List.of(authenticatedRoles) : null,
         this.attributes,
-        this.applicationName);
+        this.applicationName,
+        this.workflowIdReusePolicy);
   }
 
   /**
@@ -660,7 +688,8 @@ public record EnqueueOptions(
         this.assumedRole,
         authenticatedRoles != null ? List.of(authenticatedRoles) : null,
         this.attributes,
-        this.applicationName);
+        this.applicationName,
+        this.workflowIdReusePolicy);
   }
 
   /**
@@ -690,7 +719,41 @@ public record EnqueueOptions(
         this.assumedRole,
         this.authenticatedRoles,
         attributes,
-        this.applicationName);
+        this.applicationName,
+        this.workflowIdReusePolicy);
+  }
+
+  /**
+   * Returns a new EnqueueOptions with the specified workflow ID reuse policy.
+   *
+   * @param workflowIdReusePolicy what to do when a workflow with this ID already exists: {@link
+   *     WorkflowIdReusePolicy#RETURN_EXISTING} (the default) attaches to it, {@link
+   *     WorkflowIdReusePolicy#REJECT} refuses with {@link
+   *     dev.dbos.transact.exceptions.DBOSWorkflowIdInUseException}
+   * @return a new EnqueueOptions with the updated policy
+   */
+  public @NonNull EnqueueOptions withWorkflowIdReusePolicy(
+      @Nullable WorkflowIdReusePolicy workflowIdReusePolicy) {
+    return new EnqueueOptions(
+        this.workflowName,
+        this.className,
+        this.instanceName,
+        this.queueName,
+        this.workflowId,
+        this.appVersion,
+        this.timeout,
+        this.deadline,
+        this.deduplicationId,
+        this.priority,
+        this.queuePartitionKey,
+        this.delay,
+        this.serialization,
+        this.authenticatedUser,
+        this.assumedRole,
+        this.authenticatedRoles,
+        this.attributes,
+        this.applicationName,
+        workflowIdReusePolicy);
   }
 
   /**
@@ -722,6 +785,7 @@ public record EnqueueOptions(
         this.assumedRole,
         this.authenticatedRoles,
         this.attributes,
-        applicationName);
+        applicationName,
+        this.workflowIdReusePolicy);
   }
 }

@@ -12,9 +12,13 @@ import dev.dbos.transact.DBOS;
 import dev.dbos.transact.DBOSTestAccess;
 import dev.dbos.transact.StartWorkflowOptions;
 import dev.dbos.transact.config.DBOSConfig;
+import dev.dbos.transact.database.DequeueResult;
+import dev.dbos.transact.database.dao.QueuesDAO;
 import dev.dbos.transact.exceptions.DBOSQueueDuplicatedException;
+import dev.dbos.transact.execution.QueueService;
 import dev.dbos.transact.json.SerializationUtil;
 import dev.dbos.transact.utils.DBUtils;
+import dev.dbos.transact.utils.LogCapture;
 import dev.dbos.transact.utils.PgContainer;
 import dev.dbos.transact.utils.WorkflowStatusInternalBuilder;
 import dev.dbos.transact.workflow.ListWorkflowsInput;
@@ -33,9 +37,12 @@ import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.TimeUnit;
+import java.util.function.BiFunction;
 import java.util.function.BooleanSupplier;
 
+import ch.qos.logback.classic.Level;
 import com.zaxxer.hikari.HikariDataSource;
 import org.junit.jupiter.api.AutoClose;
 import org.junit.jupiter.api.BeforeEach;
@@ -223,9 +230,8 @@ public class DynamicQueuesTest {
 
   @Test
   public void aQueueWideRateLimitMustBeWhole() throws Exception {
-    // The other half of what the constructor cannot check. A stored row with a zero limit has to
-    // stay loadable -- the constructor is the read path -- so the write paths are the only place
-    // this rule is ever applied, on both of them.
+    // A stored row with a zero limit has to stay loadable -- the constructor is the read path --
+    // so the write paths are the only place this rule is ever applied, on both of them.
     dbos.launch();
 
     assertThrows(
@@ -616,10 +622,233 @@ public class DynamicQueuesTest {
             dbos.registerQueue(
                 "q-bad-poll", new QueueOptions().withPollingInterval(Duration.ZERO)));
 
-    // Zero or negative concurrency should fail.
+    // Negative concurrency should fail; zero pauses the queue.
     assertThrows(
         IllegalArgumentException.class,
-        () -> dbos.registerQueue("q-bad-conc", new QueueOptions().withConcurrency(0)));
+        () -> dbos.registerQueue("q-bad-conc", new QueueOptions().withConcurrency(-1)));
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> dbos.registerQueue("q-bad-conc", new QueueOptions().withWorkerConcurrency(-1)));
+    assertTrue(dbos.findQueue("q-bad-conc").isEmpty());
+
+    dbos.registerQueue("q-zero-conc", new QueueOptions().withConcurrency(0));
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> dbos.updateQueue("q-zero-conc", new QueueOptions().withConcurrency(-1)));
+    assertEquals(0, dbos.findQueue("q-zero-conc").orElseThrow().concurrency());
+  }
+
+  @Test
+  public void aRowNoWriteWouldAcceptDoesNotHideTheOtherQueues() throws Exception {
+    // The system database is shared, so it can hold a row this library's own writes refuse, such
+    // as a negative concurrency. Reading it must not fail the whole listing, or every queue
+    // disappears from listQueues and no new queue is discovered.
+    ServiceQ serviceQ = dbos.registerProxy(ServiceQ.class, new ServiceQImpl());
+    dbos.launch();
+    var qs = DBOSTestAccess.getQueueService(dbos);
+    qs.setSpeedupForTest();
+
+    insertQueueRow("q-negative", Map.of("concurrency", -1));
+    insertQueueRow("q-zero-poll", Map.of("polling_interval_sec", 0.0));
+    dbos.registerQueue("q-ok", new QueueOptions().withConcurrency(3));
+
+    var names = dbos.listQueues().stream().map(Queue::name).toList();
+    assertTrue(names.containsAll(List.of("q-negative", "q-zero-poll", "q-ok")), names.toString());
+
+    assertEquals(-1, dbos.findQueue("q-negative").orElseThrow().concurrency());
+    // A non-positive polling interval would spin the listener, so it reads as unset.
+    assertEquals(
+        Queue.DEFAULT_POLLING_INTERVAL,
+        dbos.findQueue("q-zero-poll").orElseThrow().pollingInterval());
+
+    // The dynamic queue listener still discovers a queue registered after the row appeared.
+    awaitCondition(() -> qs.findDynamicQueue("q-ok").isPresent());
+    awaitCondition(() -> qs.findDynamicQueue("q-negative").isPresent());
+
+    // A negative limit leaves no room, and is not reported as a queue running over its limit.
+    try (var logs = new LogCapture(QueueService.class, QueuesDAO.class)) {
+      var held =
+          dbos.startWorkflow(
+              () -> serviceQ.simpleQWorkflow("n"),
+              new StartWorkflowOptions().withQueue("q-negative"));
+      assertHeldWhileOthersRun(serviceQ, "q-ok", List.of(held));
+      assertQuiet(logs, "q-negative");
+    }
+  }
+
+  @Test
+  public void aZeroLimitPausesTheQueue() throws Exception {
+    // A zero concurrency or worker concurrency leaves no room under the limit, so nothing is
+    // dequeued until the limit is raised. Both write paths, runtime and client, accept it.
+    ServiceQ serviceQ = dbos.registerProxy(ServiceQ.class, new ServiceQImpl());
+    dbos.launch();
+    var qs = DBOSTestAccess.getQueueService(dbos);
+    qs.setSpeedupForTest();
+
+    try (var client = pgContainer.dbosClient();
+        var logs = new LogCapture(QueueService.class, QueuesDAO.class)) {
+      // Paused at registration, and by an update.
+      dbos.registerQueue("q-paused", new QueueOptions().withConcurrency(0));
+      client.registerQueue("q-paused-worker", new QueueOptions().withWorkerConcurrency(2));
+      client.updateQueue("q-paused-worker", new QueueOptions().withWorkerConcurrency(0));
+      dbos.registerQueue("q-running", new QueueOptions());
+      assertEquals(0, dbos.findQueue("q-paused").orElseThrow().concurrency());
+      assertEquals(0, dbos.findQueue("q-paused-worker").orElseThrow().workerConcurrency());
+
+      // A paused queue still takes an update that leaves it paused.
+      dbos.updateQueue("q-paused", new QueueOptions().withPollingInterval(Duration.ofMillis(500)));
+      assertEquals(
+          Duration.ofMillis(500), dbos.findQueue("q-paused").orElseThrow().pollingInterval());
+
+      awaitCondition(() -> qs.findDynamicQueue("q-paused").isPresent());
+      awaitCondition(() -> qs.findDynamicQueue("q-paused-worker").isPresent());
+
+      var paused =
+          dbos.startWorkflow(
+              () -> serviceQ.simpleQWorkflow("a"),
+              new StartWorkflowOptions().withQueue("q-paused"));
+      var pausedWorker =
+          dbos.startWorkflow(
+              () -> serviceQ.simpleQWorkflow("b"),
+              new StartWorkflowOptions().withQueue("q-paused-worker"));
+
+      assertHeldWhileOthersRun(serviceQ, "q-running", List.of(paused, pausedWorker));
+      assertQuiet(logs, "q-paused");
+
+      dbos.updateQueue("q-paused", new QueueOptions().withConcurrency(1));
+      client.updateQueue("q-paused-worker", new QueueOptions().withWorkerConcurrency(1));
+      assertEquals("aa", paused.getResult());
+      assertEquals("bb", pausedWorker.getResult());
+    }
+  }
+
+  @Test
+  public void aStoredPartitionWorkerLimitOfZeroLeavesNoRoom() throws Exception {
+    // No write stores one, but a row can hold it. With a partition concurrency of 1 the queue
+    // would otherwise take the batched dequeue, which reads no worker limit at all.
+    ServiceQ serviceQ = dbos.registerProxy(ServiceQ.class, new ServiceQImpl());
+    dbos.launch();
+    var qs = DBOSTestAccess.getQueueService(dbos);
+    qs.setSpeedupForTest();
+
+    insertQueueRow(
+        "q-pwc-zero",
+        Map.of(
+            "partition_concurrency",
+            1,
+            "partition_worker_concurrency",
+            0,
+            "partition_queue",
+            true));
+    dbos.registerQueue("q-running", new QueueOptions());
+    assertTrue(dbos.listQueues().stream().anyMatch(q -> q.name().equals("q-pwc-zero")));
+    awaitCondition(() -> qs.findDynamicQueue("q-pwc-zero").isPresent());
+
+    try (var logs = new LogCapture(QueueService.class, QueuesDAO.class)) {
+      var held = new ArrayList<WorkflowHandle<String, RuntimeException>>();
+      for (var partition : List.of("a", "b")) {
+        held.add(
+            dbos.startWorkflow(
+                () -> serviceQ.simpleQWorkflow(partition),
+                new StartWorkflowOptions()
+                    .withQueue("q-pwc-zero")
+                    .withQueuePartitionKey(partition)));
+      }
+      assertHeldWhileOthersRun(serviceQ, "q-running", held);
+      assertQuiet(logs, "q-pwc-zero");
+    }
+  }
+
+  @Test
+  public void aStoredRateLimitPeriodOfZeroAllowsTheMaxPerPoll() throws Exception {
+    // No write stores one, but a row can hold it. A window of no length counts no earlier starts,
+    // so each poll may start up to the max: the queue drains, a poll at a time, without failing.
+    // SystemDatabaseTest pins how much one claim takes.
+    ServiceQ serviceQ = dbos.registerProxy(ServiceQ.class, new ServiceQImpl());
+    dbos.launch();
+    var qs = DBOSTestAccess.getQueueService(dbos);
+    qs.setSpeedupForTest();
+
+    insertQueueRow(
+        "q-rl-zero",
+        Map.of(
+            "rate_limit_max",
+            2,
+            "rate_limit_period_sec",
+            0.0,
+            "partition_rate_limit_max",
+            2,
+            "partition_rate_limit_period_sec",
+            0.0,
+            "partition_queue",
+            true));
+    var queue = dbos.findQueue("q-rl-zero").orElseThrow();
+    assertEquals(Duration.ZERO, queue.partitionRateLimit().period());
+    awaitCondition(() -> qs.findDynamicQueue("q-rl-zero").isPresent());
+
+    try (var logs = new LogCapture(QueueService.class, QueuesDAO.class)) {
+      var handles = new ArrayList<WorkflowHandle<String, RuntimeException>>();
+      for (var input : List.of("a", "b", "c")) {
+        handles.add(
+            dbos.startWorkflow(
+                () -> serviceQ.simpleQWorkflow(input),
+                new StartWorkflowOptions().withQueue("q-rl-zero").withQueuePartitionKey("p")));
+      }
+      for (var handle : handles) {
+        handle.getResult();
+        assertEquals(WorkflowState.SUCCESS, handle.getStatus().status());
+      }
+      assertQuiet(logs, "q-rl-zero");
+    }
+  }
+
+  /**
+   * Runs a workflow on {@code runningQueue} to completion, then gives the held queues' listeners
+   * the same time again, and asserts the held workflows are still enqueued. Completing the sibling
+   * shows the listeners are polling, so the held workflows stayed put because there was no room.
+   */
+  private void assertHeldWhileOthersRun(
+      ServiceQ serviceQ,
+      String runningQueue,
+      List<? extends WorkflowHandle<String, RuntimeException>> held)
+      throws Exception {
+    var sibling =
+        dbos.startWorkflow(
+            () -> serviceQ.simpleQWorkflow("s"),
+            new StartWorkflowOptions().withQueue(runningQueue));
+    assertEquals("ss", sibling.getResult());
+    Thread.sleep(500);
+    for (var handle : held) {
+      assertEquals(WorkflowState.ENQUEUED, handle.getStatus().status(), handle.workflowId());
+    }
+  }
+
+  /** Asserts that no poll of {@code queueName} failed or warned about running over a limit. */
+  private static void assertQuiet(LogCapture logs, String queueName) {
+    assertEquals(List.of(), logs.messages(Level.WARN, queueName));
+  }
+
+  /** Writes a queue row directly, bypassing this library's validation. */
+  private void insertQueueRow(String name, Map<String, Object> columns) throws Exception {
+    var names = new ArrayList<>(List.of("name"));
+    var values = new ArrayList<Object>(List.of(name));
+    columns.forEach(
+        (column, value) -> {
+          names.add(column);
+          values.add(value);
+        });
+    var sql =
+        "INSERT INTO dbos.queues (%s) VALUES (%s)"
+            .formatted(
+                String.join(", ", names),
+                String.join(", ", Collections.nCopies(names.size(), "?")));
+    try (Connection connection = DBUtils.getConnection(dbosConfig);
+        PreparedStatement ps = connection.prepareStatement(sql)) {
+      for (int k = 0; k < values.size(); k++) {
+        ps.setObject(k + 1, values.get(k));
+      }
+      assertEquals(1, ps.executeUpdate());
+    }
   }
 
   @Test
@@ -1039,24 +1268,26 @@ public class DynamicQueuesTest {
     for (int i = 0; i < 4; i++) {
       String wfid = "id" + i;
       var status = builder.workflowId(wfid).deduplicationId("dedup" + i).build();
-      systemDatabase.initWorkflowStatus(status, null);
+      systemDatabase.initWorkflowStatus(status, null, null);
     }
 
     var readBack = systemDatabase.listWorkflows(new ListWorkflowsInput("id0")).get(0);
     assertEquals(List.of("admin", "operator"), readBack.authenticatedRoles());
 
     List<String> idsToRun =
-        systemDatabase.startQueuedWorkflows(
-            qwithWCLimit, executorId, appVersion, null, 0, 0, "test-claim");
+        systemDatabase
+            .startQueuedWorkflows(qwithWCLimit, executorId, appVersion, null, 0, 0, "test-claim")
+            .workflowIds();
 
     assertEquals(2, idsToRun.size());
 
     // 2 are now in Pending; pass localRunningCount=2 to simulate in-memory tracking.
     // So no de queueing
-    idsToRun =
+    var stopped =
         systemDatabase.startQueuedWorkflows(
             qwithWCLimit, executorId, appVersion, null, 2, 2, "test-claim");
-    assertEquals(0, idsToRun.size());
+    assertEquals(0, stopped.workflowIds().size());
+    assertEquals(DequeueResult.StopReason.WORKER_CONCURRENCY, stopped.stopReason());
 
     // mark the first 2 as success
     DBUtils.updateAllWorkflowStates(
@@ -1064,21 +1295,24 @@ public class DynamicQueuesTest {
 
     // next 2 get dequeued
     idsToRun =
-        systemDatabase.startQueuedWorkflows(
-            qwithWCLimit, executorId, appVersion, null, 0, 0, "test-claim");
+        systemDatabase
+            .startQueuedWorkflows(qwithWCLimit, executorId, appVersion, null, 0, 0, "test-claim")
+            .workflowIds();
     assertEquals(2, idsToRun.size());
 
     DBUtils.updateAllWorkflowStates(
         dataSource, WorkflowState.PENDING.name(), WorkflowState.SUCCESS.name());
     idsToRun =
-        systemDatabase.startQueuedWorkflows(
-            qwithWCLimit,
-            Constants.DEFAULT_EXECUTORID,
-            Constants.DEFAULT_APP_VERSION,
-            null,
-            0,
-            0,
-            "test-claim");
+        systemDatabase
+            .startQueuedWorkflows(
+                qwithWCLimit,
+                Constants.DEFAULT_EXECUTORID,
+                Constants.DEFAULT_APP_VERSION,
+                null,
+                0,
+                0,
+                "test-claim")
+            .workflowIds();
     assertEquals(0, idsToRun.size());
   }
 
@@ -1124,7 +1358,7 @@ public class DynamicQueuesTest {
     for (int i = 0; i < 2; i++) {
       String wfid = "id" + i;
       var status = builder.workflowId(wfid).deduplicationId("dedup" + i).build();
-      systemDatabase.initWorkflowStatus(status, null);
+      systemDatabase.initWorkflowStatus(status, null, null);
     }
 
     // executor2
@@ -1133,30 +1367,115 @@ public class DynamicQueuesTest {
       String wfid = "id" + i;
       var status =
           builder.workflowId(wfid).deduplicationId("dedup" + i).executorId(executor2).build();
-      systemDatabase.initWorkflowStatus(status, null);
+      systemDatabase.initWorkflowStatus(status, null, null);
 
       DBUtils.setWorkflowState(dataSource, wfid, WorkflowState.PENDING.name());
     }
 
-    List<String> idsToRun =
+    // The count a partitioned sweep takes up front sees what the claim below counts against the
+    // limit: every executor's running workflows, and not the two still enqueued.
+    assertEquals(3, systemDatabase.countPendingQueueWorkflows("QwithWCLimit"));
+
+    var stopped =
         systemDatabase.startQueuedWorkflows(
             qwithWCLimit, executorId, appVersion, null, 0, 0, "test-claim");
     // 0 because global concurrency limit is reached
-    assertEquals(0, idsToRun.size());
+    assertEquals(0, stopped.workflowIds().size());
+    assertEquals(DequeueResult.StopReason.CONCURRENCY, stopped.stopReason());
+    List<String> idsToRun;
 
     DBUtils.updateAllWorkflowStates(
         dataSource, WorkflowState.PENDING.name(), WorkflowState.SUCCESS.name());
     idsToRun =
-        systemDatabase.startQueuedWorkflows(
-            qwithWCLimit,
-            // executorId,
-            executor2,
-            appVersion,
-            null,
-            0,
-            0,
-            "test-claim");
+        systemDatabase
+            .startQueuedWorkflows(
+                qwithWCLimit,
+                // executorId,
+                executor2,
+                appVersion,
+                null,
+                0,
+                0,
+                "test-claim")
+            .workflowIds();
     assertEquals(2, idsToRun.size());
+  }
+
+  /**
+   * A claim names the limit that left it no room, at the scope the limit is enforced at. A
+   * partitioned sweep ends on a queue-wide stop and moves on past a partition's own, so a legacy
+   * queue, whose rate limit applies per partition, must report that limit as a partition's.
+   */
+  @Test
+  @SuppressWarnings("removal") // registers a queue with the deprecated partitionQueue flag
+  public void aClaimNamesTheLimitThatLeftNoRoom() throws Exception {
+    dbos.launch();
+    var systemDatabase = DBOSTestAccess.getSystemDatabase(dbos);
+    var dbosExecutor = DBOSTestAccess.getDbosExecutor(dbos);
+    var queueService = DBOSTestAccess.getQueueService(dbos);
+    String executorId = dbosExecutor.executorId();
+    String appVersion = dbosExecutor.appVersion();
+
+    var oneAMinute = Duration.ofSeconds(60);
+    dbos.registerQueue(
+        "legacy-rl", new QueueOptions().withRateLimit(1, oneAMinute).andPartitionQueue(true));
+    dbos.registerQueue(
+        "wide-rl", new QueueOptions().withRateLimit(1, oneAMinute).withPartitionConcurrency(5));
+    dbos.registerQueue("part-conc", new QueueOptions().withPartitionConcurrency(1));
+
+    // Nothing else may claim these rows while the test does.
+    queueService.close();
+    while (!queueService.isStopped()) {
+      Thread.sleep(100);
+    }
+
+    var builder =
+        new WorkflowStatusInternalBuilder()
+            .workflowName("StopReasonWorkflow")
+            .className("com.example.StopReason")
+            .executorId(executorId)
+            .appVersion(appVersion)
+            .priority(1)
+            .inputs("[]");
+    for (var queueName : List.of("legacy-rl", "wide-rl", "part-conc")) {
+      for (var id : List.of("a1", "a2", "b1")) {
+        systemDatabase.initWorkflowStatus(
+            builder
+                .workflowId(queueName + "-" + id)
+                .queueName(queueName)
+                .queuePartitionKey(id.substring(0, 1))
+                .build(),
+            null,
+            null);
+      }
+    }
+
+    BiFunction<String, String, DequeueResult> claim =
+        (queueName, partition) ->
+            systemDatabase.startQueuedWorkflows(
+                dbos.findQueue(queueName).orElseThrow(),
+                executorId,
+                appVersion,
+                partition,
+                0,
+                0,
+                "test-claim");
+
+    // Legacy: the queue's one start a minute is per partition, so b still has room.
+    assertEquals(1, claim.apply("legacy-rl", "a").workflowIds().size());
+    assertEquals(
+        DequeueResult.StopReason.PARTITION_RATE_LIMIT, claim.apply("legacy-rl", "a").stopReason());
+    assertEquals(List.of("legacy-rl-b1"), claim.apply("legacy-rl", "b").workflowIds());
+
+    // Queue-wide: the one start a minute is shared, so b has none left either.
+    assertEquals(1, claim.apply("wide-rl", "a").workflowIds().size());
+    assertEquals(DequeueResult.StopReason.RATE_LIMIT, claim.apply("wide-rl", "b").stopReason());
+
+    // A partition's own concurrency: a is full, b is not.
+    assertEquals(1, claim.apply("part-conc", "a").workflowIds().size());
+    assertEquals(
+        DequeueResult.StopReason.PARTITION_CONCURRENCY, claim.apply("part-conc", "a").stopReason());
+    assertEquals(List.of("part-conc-b1"), claim.apply("part-conc", "b").workflowIds());
   }
 
   @Test
@@ -1236,7 +1555,7 @@ public class DynamicQueuesTest {
     // two workflows this executor is still running alone -- they are PENDING under "local", which
     // this sweep does not name, so they keep the two concurrency slots they are actually using.
     var executor = DBOSTestAccess.getDbosExecutor(dbos);
-    List<String> recovered = executor.recoverPendingWorkflows(List.of("other"));
+    List<String> recovered = executor.recoverPendingWorkflows(List.of("other"), null);
     assertEquals(List.of(handle3.workflowId()), recovered);
 
     assertEquals(2, impl.counter.get());
@@ -1344,10 +1663,20 @@ public class DynamicQueuesTest {
     Thread.sleep(200);
     assertEquals(WorkflowState.ENQUEUED, regularHandle.getStatus().status());
 
-    var resumedHandle = dbos.<Integer, Exception>resumeWorkflow("resumable");
-    assertEquals(99, (int) resumedHandle.getResult());
+    // Resuming leaves the workflow on its queue, behind the concurrency limit. Resuming it onto the
+    // internal queue bypasses the limit and runs it immediately.
+    try {
+      dbos.resumeWorkflow("resumable");
+      var status = regularHandle.getStatus();
+      assertEquals(WorkflowState.ENQUEUED, status.status());
+      assertEquals("test_queue", status.queueName());
 
-    impl.latch.countDown();
+      var resumedHandle =
+          dbos.<Integer, Exception>resumeWorkflow("resumable", Constants.DBOS_INTERNAL_QUEUE);
+      assertEquals(99, (int) resumedHandle.getResult());
+    } finally {
+      impl.latch.countDown();
+    }
     blockedHandle.getResult();
     assertTrue(DBUtils.queueEntriesAreCleanedUp(dataSource));
   }

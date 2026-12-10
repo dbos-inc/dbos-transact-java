@@ -1,8 +1,6 @@
 package dev.dbos.transact.database;
 
 import dev.dbos.transact.Constants;
-import dev.dbos.transact.conductor.ConductorSystemDatabase;
-import dev.dbos.transact.conductor.WorkflowFork;
 import dev.dbos.transact.config.DBOSConfig;
 import dev.dbos.transact.database.dao.ApplicationRenameDAO;
 import dev.dbos.transact.database.dao.ApplicationVersionDAO;
@@ -21,6 +19,10 @@ import dev.dbos.transact.exceptions.*;
 import dev.dbos.transact.internal.Validation;
 import dev.dbos.transact.json.DBOSSerializer;
 import dev.dbos.transact.json.SerializationUtil;
+import dev.dbos.transact.spi.EnterpriseSystemDatabase;
+import dev.dbos.transact.spi.RecordedRecv;
+import dev.dbos.transact.spi.WorkflowFork;
+import dev.dbos.transact.spi.WorkflowRewind;
 import dev.dbos.transact.workflow.ApplicationRowCounts;
 import dev.dbos.transact.workflow.Debouncer.DebounceIds;
 import dev.dbos.transact.workflow.DeduplicationHolder;
@@ -34,6 +36,7 @@ import dev.dbos.transact.workflow.SendMessage;
 import dev.dbos.transact.workflow.StepInfo;
 import dev.dbos.transact.workflow.VersionInfo;
 import dev.dbos.transact.workflow.WorkflowDelay;
+import dev.dbos.transact.workflow.WorkflowIdReusePolicy;
 import dev.dbos.transact.workflow.WorkflowSchedule;
 import dev.dbos.transact.workflow.WorkflowStatus;
 import dev.dbos.transact.workflow.internal.StepResult;
@@ -46,6 +49,7 @@ import java.util.*;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
 import java.util.function.Predicate;
 
@@ -202,16 +206,31 @@ public class SystemDatabase implements AutoCloseable {
 
     var pollingLimiter =
         new PollingLimiter(resolvePollingConcurrency(dataSource, pollingConcurrency));
-    this.ctx =
-        new DbContext(
-            dataSource, schema, serializer, this.closed::get, executorId, appName, pollingLimiter);
-    this.created = created;
+    // Asked once, here, and kept on the context for the queue claims that branch on it. The
+    // validation above has already connected, so this fails only if the database just went away.
+    boolean cockroach;
     try {
-      useListenNotify = isCockroach(dataSource) ? false : useListenNotify;
+      cockroach = isCockroach(dataSource);
     } catch (SQLException e) {
-      logger.error("Failed to determine if dataSource is CockroachDB", e);
+      if (created && dataSource instanceof HikariDataSource hikariDataSource) {
+        hikariDataSource.close();
+      }
+      throw new IllegalStateException("Failed to determine if dataSource is CockroachDB", e);
+    }
+    if (cockroach) {
       useListenNotify = false;
     }
+    this.ctx =
+        new DbContext(
+            dataSource,
+            schema,
+            serializer,
+            this.closed::get,
+            executorId,
+            appName,
+            pollingLimiter,
+            cockroach);
+    this.created = created;
 
     notificationSource =
         useListenNotify
@@ -600,11 +619,11 @@ public class SystemDatabase implements AutoCloseable {
    * 55P03 lock_not_available, raised by the {@code FOR UPDATE NOWAIT} that rate-limited queues take
    * so every executor sees a consistent count.
    *
-   * <p>40001 serialization_failure counts too: a dequeue that escalates to REPEATABLE READ to keep
-   * a shared budget consistent loses the race the same way, and the queue listener reacts to both
-   * identically. TypeScript classifies exactly these two codes here, and Go the same plus 40P01.
-   * Java follows TypeScript and leaves deadlocks out: nothing in the dequeue expects one, so a
-   * deadlock is a real error and should be logged as one.
+   * <p>40001 serialization_failure counts too: on CockroachDB, which has no claim lock, a dequeue
+   * claims a shared budget at SERIALIZABLE and loses the race the same way, and the queue listener
+   * reacts to both identically. TypeScript classifies exactly these two codes here, and Go the same
+   * plus 40P01. Java follows TypeScript and leaves deadlocks out: nothing in the dequeue expects
+   * one, so a deadlock is a real error and should be logged as one.
    *
    * <p>{@link #dbRetry} no longer absorbs class 40, so a serialization failure now reaches this
    * caller rather than being slept off on a pooled thread.
@@ -863,19 +882,23 @@ public class SystemDatabase implements AutoCloseable {
    * The database's clock in epoch milliseconds, for inlining into SQL. The workflow_status and
    * queues times that executors compare with each other are stamped and compared on this clock:
    * created_at, updated_at, completed_at, started_at_epoch_ms, the rate-limit window, a workflow's
-   * deadline, and the release of a delayed workflow. Executors sharing a system database would
-   * otherwise write those rows on as many clocks as there are hosts, and FIFO order, rate limits,
-   * timeouts, delays and retention would all inherit the skew between them. Where an executor acts
-   * on a deadline itself, it measures the time left from a {@link DatabaseTime} reading with its
-   * monotonic clock.
+   * deadline, and the release of a delayed workflow. So are a durable sleep's wake time and a
+   * recv's or getEvent's timeout, which a recovering executor replays, and the stamps of the steps
+   * that record them, set from a {@link DatabaseTime} reading. Executors sharing a system database
+   * would otherwise write those rows on as many clocks as there are hosts, and FIFO order, rate
+   * limits, timeouts, delays and retention would all inherit the skew between them. Where an
+   * executor acts on a deadline itself, it measures the time left from a {@link DatabaseTime}
+   * reading with its monotonic clock.
    *
-   * <p>Times that only the writing executor reads stay on the JVM's clock: step timings and the
-   * durable sleep, recv and getEvent timeouts. So, for now, do the end of a relative delay, which
-   * the enqueuing JVM resolves, and debounce deadlines.
+   * <p>Times that only the writing executor reads stay on the JVM's clock: other steps' timings.
+   * So, for now, do the end of a relative delay, which the enqueuing JVM resolves, and debounce
+   * deadlines.
    *
    * <p>now() is the transaction's start time on Postgres and CockroachDB alike, so every statement
-   * in one transaction reads the same value. It matches the column defaults, which is what keeps a
-   * payload row's retention_timestamp from landing before its status row's created_at.
+   * in one transaction reads the same value. The created_at, updated_at and workflow_input
+   * retention_timestamp column defaults read clock_timestamp() instead (migrations 132 and 133),
+   * which is never earlier, so a status row stamped with this keeps its input's retention_timestamp
+   * from landing before its created_at.
    */
   public static final String NOW_EPOCH_MS = "(EXTRACT(epoch FROM now()) * 1000.0)::bigint";
 
@@ -895,8 +918,10 @@ public class SystemDatabase implements AutoCloseable {
    * The database's clock in epoch milliseconds as the statement evaluates it, for a {@link
    * DatabaseTime} reading. Unlike {@link #NOW_EPOCH_MS}, which is the transaction's start, it
    * includes the time the statement spent before returning, such as a wait on a lock, so a deadline
-   * measured from the reading is not pushed out by that wait. Never stamped into a row: rows take
-   * {@link #NOW_EPOCH_MS}, so one transaction's stamps agree.
+   * measured from the reading is not pushed out by that wait. Never inlined as a row's stamp: rows
+   * take {@link #NOW_EPOCH_MS}, so one transaction's stamps agree. A reading's value is recorded
+   * where a step's time is set from it: a durable sleep's wake time, a recv's or getEvent's
+   * deadline, and the stamps of those steps.
    */
   public static final String CLOCK_TIMESTAMP_EPOCH_MS =
       "(EXTRACT(epoch FROM clock_timestamp()) * 1000.0)::bigint";
@@ -931,29 +956,41 @@ public class SystemDatabase implements AutoCloseable {
    * @param initStatus The initial workflow status details.
    * @param maxRetries The workflow's configured attempt budget, reported if it is already
    *     dead-lettered.
+   * @param workflowIdReusePolicy What to do when a workflow with this ID already exists; null is
+   *     {@link WorkflowIdReusePolicy#RETURN_EXISTING}.
    * @return An object containing the current status and optionally the deadline epoch milliseconds.
    * @throws DBOSConflictingWorkflowException If a conflicting workflow already exists.
+   * @throws DBOSWorkflowIdInUseException If the policy is {@link WorkflowIdReusePolicy#REJECT} and
+   *     a workflow with this ID already exists.
    * @throws DBOSMaxRecoveryAttemptsExceededException If the workflow has already been
    *     dead-lettered.
    */
   public WorkflowInitResult initWorkflowStatus(
-      WorkflowStatusInternal initStatus, @Nullable Integer maxRetries) {
-    return initWorkflowStatus(initStatus, maxRetries, null);
+      WorkflowStatusInternal initStatus,
+      @Nullable Integer maxRetries,
+      @Nullable WorkflowIdReusePolicy workflowIdReusePolicy) {
+    return initWorkflowStatus(initStatus, maxRetries, workflowIdReusePolicy, null);
   }
 
   /**
-   * As {@link #initWorkflowStatus(WorkflowStatusInternal, Integer)}, for a child workflow: the
-   * child's row and its parent's step recording it are written in one transaction, and only while
-   * the parent's execution still owns the parent, so a parent that has lost its workflow can
-   * neither start a child nor record one.
+   * As {@link #initWorkflowStatus(WorkflowStatusInternal, Integer, WorkflowIdReusePolicy)}, for a
+   * child workflow: the child's row and its parent's step recording it are written in one
+   * transaction, and only while the parent's execution still owns the parent, so a parent that has
+   * lost its workflow can neither start a child nor record one.
    */
   public WorkflowInitResult initChildWorkflowStatus(
-      WorkflowStatusInternal initStatus, @Nullable Integer maxRetries, ChildOf parent) {
-    return initWorkflowStatus(initStatus, maxRetries, parent);
+      WorkflowStatusInternal initStatus,
+      @Nullable Integer maxRetries,
+      @Nullable WorkflowIdReusePolicy workflowIdReusePolicy,
+      ChildOf parent) {
+    return initWorkflowStatus(initStatus, maxRetries, workflowIdReusePolicy, parent);
   }
 
   private WorkflowInitResult initWorkflowStatus(
-      WorkflowStatusInternal initStatus, @Nullable Integer maxRetries, @Nullable ChildOf parent) {
+      WorkflowStatusInternal initStatus,
+      @Nullable Integer maxRetries,
+      @Nullable WorkflowIdReusePolicy workflowIdReusePolicy,
+      @Nullable ChildOf parent) {
     // The token tells this call whether it created the row or found one already there. Generated
     // outside the retry loop, so an attempt that committed but lost its acknowledgement recognizes
     // its own row on the retry. A row created PENDING is also owned by it.
@@ -968,7 +1005,13 @@ public class SystemDatabase implements AutoCloseable {
         "initWorkflowStatus",
         () ->
             WorkflowDAO.initWorkflowStatus(
-                ctx, initStatus, delayUntilEpochMs, maxRetries, creatorXid, parent));
+                ctx,
+                initStatus,
+                delayUntilEpochMs,
+                maxRetries,
+                creatorXid,
+                workflowIdReusePolicy,
+                parent));
   }
 
   /**
@@ -1374,6 +1417,7 @@ public class SystemDatabase implements AutoCloseable {
       String className,
       @Nullable String instanceName,
       String queueName,
+      String qualifiedDeduplicationId,
       String deduplicationId,
       long delayUntilEpochMs,
       Object[] args,
@@ -1393,6 +1437,7 @@ public class SystemDatabase implements AutoCloseable {
                 className,
                 instanceName,
                 queueName,
+                qualifiedDeduplicationId,
                 deduplicationId,
                 delayUntilEpochMs,
                 args,
@@ -1401,15 +1446,19 @@ public class SystemDatabase implements AutoCloseable {
                 caller));
   }
 
-  /** Returns the given executors' PENDING workflows to their queues; reports which rows moved. */
-  public List<String> reenqueueForRecovery(
-      List<String> executorIds, String appVersion, String recoveryQueueName) {
+  /**
+   * Returns the given executors' PENDING workflows to their queues, from {@code appVersion} only
+   * when it is not null; reports which rows moved, by executor.
+   */
+  public Map<String, List<String>> reenqueueForRecovery(
+      List<String> executorIds, @Nullable String appVersion, String recoveryQueueName) {
     return dbRetry(
         () -> QueuesDAO.reenqueueForRecovery(ctx, executorIds, appVersion, recoveryQueueName));
   }
 
   /**
-   * Moves claimed workflows that have exhausted their attempts off the queue.
+   * Dead-letters claimed workflows that have exhausted their attempts. They keep their queue, so a
+   * resume puts them back on it.
    *
    * <p>Guarded on PENDING like every other claim-owning write, and on the attempt count the
    * decision was read from, so a row another executor has already moved on -- or one given a fresh
@@ -1424,6 +1473,13 @@ public class SystemDatabase implements AutoCloseable {
 
   public List<String> getQueuePartitions(String queueName) {
     return dbOnce(() -> QueuesDAO.getQueuePartitions(ctx, queueName));
+  }
+
+  /**
+   * How many of this queue's workflows are running across every executor; see {@link QueuesDAO}.
+   */
+  public int countPendingQueueWorkflows(String queueName) {
+    return dbOnce(() -> QueuesDAO.countPendingQueueWorkflows(ctx, queueName));
   }
 
   public boolean upsertQueue(
@@ -1501,7 +1557,7 @@ public class SystemDatabase implements AutoCloseable {
                 ctx, DB_POLLING_INTERVAL, workflowId, failIfMissing));
   }
 
-  public List<String> startQueuedWorkflows(
+  public DequeueResult startQueuedWorkflows(
       Queue queue,
       String executorId,
       String appVersion,
@@ -1522,7 +1578,7 @@ public class SystemDatabase implements AutoCloseable {
                 ownerXid));
   }
 
-  /** Claims every idle partition's head workflow in one transaction; see {@link QueuesDAO}. */
+  /** Claims every idle partition's head workflow; see {@link QueuesDAO}. */
   public List<String> startQueuedPartitionedWorkflows(
       Queue queue, String executorId, String appVersion, long maxTasks, String ownerXid) {
     return dbOnce(
@@ -1534,6 +1590,7 @@ public class SystemDatabase implements AutoCloseable {
                 appVersion,
                 maxTasks,
                 QueuesDAO.PARTITIONED_DEQUEUE_SWEEP_CAP,
+                QueuesDAO.PARTITIONED_DEQUEUE_BATCH_SIZE,
                 ownerXid));
   }
 
@@ -1567,6 +1624,8 @@ public class SystemDatabase implements AutoCloseable {
       String topic,
       Duration timeout,
       String ownerXid) {
+    // Outside the retry, so every attempt measures the timeout from the first one's reading.
+    var firstReading = new AtomicReference<DatabaseTime>();
     return dbRetry(
         () ->
             NotificationsDAO.recv(
@@ -1578,7 +1637,8 @@ public class SystemDatabase implements AutoCloseable {
                 topic,
                 notificationRecheckInterval(),
                 createSubscription,
-                ownerXid));
+                ownerXid,
+                firstReading));
   }
 
   public void setEvent(
@@ -1598,6 +1658,8 @@ public class SystemDatabase implements AutoCloseable {
   }
 
   public Object getEvent(String targetId, String key, Duration timeout, GetEventCaller caller) {
+    // Outside the retry, so every attempt measures the timeout from the first one's reading.
+    var firstReading = new AtomicReference<DatabaseTime>();
     return dbRetry(
         () ->
             NotificationsDAO.getEvent(
@@ -1607,12 +1669,69 @@ public class SystemDatabase implements AutoCloseable {
                 timeout,
                 caller,
                 notificationRecheckInterval(),
-                createSubscription));
+                createSubscription,
+                firstReading));
   }
 
+  /** Whether this system database is CockroachDB. */
+  public boolean isCockroach() {
+    return ctx.isCockroach();
+  }
+
+  /** What the recv recorded under {@code stepId} returned, if it has run. */
+  public Optional<RecordedRecv> recordedRecv(String workflowId, int stepId, String ownerXid) {
+    return dbRetry(() -> NotificationsDAO.recordedRecv(ctx, workflowId, stepId, ownerXid));
+  }
+
+  /**
+   * A recv's deadline, recorded the first time and read back by a replay, with the reading of the
+   * database's clock it is measured from.
+   */
+  public DurableDeadline recvDeadline(
+      String workflowId, int timeoutStepId, Duration timeout, String ownerXid) {
+    // Outside the retry, so every attempt sets the deadline from the first one's reading.
+    var firstReading = new AtomicReference<DatabaseTime>();
+    return dbRetryIncludingSerializationError(
+        "recvDeadline",
+        () ->
+            StepsDAO.durableDeadline(
+                ctx, workflowId, timeoutStepId, timeout, ownerXid, firstReading));
+  }
+
+  /**
+   * A sleep's wake time, recorded the first time and read back by a replay, with the reading of the
+   * database's clock it is measured from.
+   */
+  public DurableDeadline sleepEnd(
+      String workflowId, int functionId, Duration duration, String ownerXid) {
+    // Outside the retry, so every attempt sets the wake time from the first one's reading.
+    var firstReading = new AtomicReference<DatabaseTime>();
+    return dbRetryIncludingSerializationError(
+        "sleepEnd",
+        () ->
+            StepsDAO.durableSleepEndTime(
+                ctx, workflowId, functionId, duration, ownerXid, firstReading));
+  }
+
+  /**
+   * A durable sleep: records its wake time the first time, and waits until the database's clock
+   * reaches the wake time, measured on the monotonic clock from the reading it came with.
+   */
   public void sleep(String workflowId, int functionId, Duration duration, String ownerXid) {
-    dbRetryIncludingSerializationError(
-        "sleep", () -> StepsDAO.sleep(ctx, workflowId, functionId, duration, ownerXid));
+    // Only the recording is retried. The wait is not, so a failed attempt neither restarts it nor
+    // stretches it by the backoff.
+    var wake = sleepEnd(workflowId, functionId, duration, ownerXid);
+    var left = wake.remaining();
+    logger.debug("Sleeping until {} (duration {})", wake.at(), left);
+    if (left.isNegative() || left.isZero()) {
+      return;
+    }
+    try {
+      Thread.sleep(left.toMillis());
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+      throw new RuntimeException("Sleep was interrupted for workflow " + workflowId, e);
+    }
   }
 
   public void cancelWorkflows(List<String> workflowIds, boolean cancelChildren) {
@@ -1628,8 +1747,9 @@ public class SystemDatabase implements AutoCloseable {
     return dbRetry(() -> WorkflowDAO.cancelOwnedWorkflow(ctx, workflowId, ownerXid));
   }
 
-  public void resumeWorkflows(List<String> workflowIds, String queueName) {
-    dbRetry(() -> WorkflowDAO.resumeWorkflows(ctx, workflowIds, queueName));
+  public void resumeWorkflows(
+      List<String> workflowIds, @Nullable String queueName, @Nullable String queuePartitionKey) {
+    dbRetry(() -> WorkflowDAO.resumeWorkflows(ctx, workflowIds, queueName, queuePartitionKey));
   }
 
   public void updateWorkflowAttributes(String workflowId, Map<String, Object> attributes) {
@@ -1667,13 +1787,21 @@ public class SystemDatabase implements AutoCloseable {
         });
   }
 
-  public void rewindWorkflow(String workflowId, int startStep, RewindOptions options) {
+  /**
+   * Rewinds each workflow from its own start step, all or nothing in one transaction. The rewinds
+   * must already be one per workflow.
+   */
+  public void rewindWorkflows(List<WorkflowRewind> rewinds, RewindOptions options) {
+    if (rewinds.isEmpty()) {
+      return;
+    }
     dbRetryIncludingSerializationError(
-        "rewindWorkflow", () -> WorkflowDAO.rewindWorkflow(ctx, workflowId, startStep, options));
+        "rewindWorkflows", () -> WorkflowDAO.rewindWorkflows(ctx, rewinds, options));
   }
 
-  public void checkRewindable(String workflowId, int startStep) {
-    dbRetry(() -> WorkflowDAO.checkRewindable(ctx, workflowId, startStep));
+  /** Refuses, naming the workflow, if any of them is missing or not in a terminal state. */
+  public void checkRewindable(List<String> workflowIds) {
+    dbRetry(() -> WorkflowDAO.checkRewindable(ctx, workflowIds));
   }
 
   public void createApplicationVersion(String versionName, @Nullable String applicationName) {
@@ -1834,11 +1962,11 @@ public class SystemDatabase implements AutoCloseable {
   }
 
   /**
-   * This database as the Conductor client in {@code dev.dbos:transact-enterprise} sees it: its
-   * connections and schema, and the retries this class's own calls use.
+   * This database as {@code dev.dbos:transact-enterprise} sees it: its connections and schema, and
+   * the retries this class's own calls use.
    */
-  public ConductorSystemDatabase forConductor() {
-    return new ConductorSystemDatabase() {
+  public EnterpriseSystemDatabase forEnterprise() {
+    return new EnterpriseSystemDatabase() {
       @Override
       public DataSource dataSource() {
         return ctx.dataSource();
@@ -1847,6 +1975,30 @@ public class SystemDatabase implements AutoCloseable {
       @Override
       public String schema() {
         return ctx.schema();
+      }
+
+      @Override
+      public boolean isCockroach() {
+        return SystemDatabase.this.isCockroach();
+      }
+
+      @Override
+      public boolean tryAdvisoryLock(Connection connection, String... nameParts)
+          throws SQLException {
+        var key = AdvisoryLocks.lockKey(AdvisoryLocks.lockName(nameParts));
+        try (var stmt = connection.prepareStatement("SELECT pg_try_advisory_xact_lock(?)")) {
+          stmt.setLong(1, key);
+          try (var rs = stmt.executeQuery()) {
+            return rs.next() && rs.getBoolean(1);
+          }
+        }
+      }
+
+      @Override
+      public void checkOwner(Connection connection, String workflowId, String ownerXid)
+          throws SQLException {
+        // Unwrapped, unlike SystemDatabase.checkOwner: the caller retries on SQLException.
+        WorkflowDAO.checkOwner(connection, ctx.schema(), workflowId, ownerXid);
       }
 
       @Override

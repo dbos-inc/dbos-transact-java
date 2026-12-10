@@ -1,4 +1,4 @@
-package dev.dbos.transact.conductor;
+package dev.dbos.transact.spi;
 
 import dev.dbos.transact.AlertHandler;
 import dev.dbos.transact.workflow.ForkOptions;
@@ -11,6 +11,7 @@ import dev.dbos.transact.workflow.VersionInfo;
 import dev.dbos.transact.workflow.WorkflowSchedule;
 import dev.dbos.transact.workflow.WorkflowStatus;
 
+import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
 import java.util.Map;
@@ -19,15 +20,16 @@ import java.util.Optional;
 import org.jspecify.annotations.Nullable;
 
 /**
- * Everything the Conductor client in {@code dev.dbos:transact-enterprise} may call on a launched
- * DBOS instance. It is not application API.
+ * Everything {@code dev.dbos:transact-enterprise} may call on a launched DBOS instance: the
+ * Conductor client and every other enterprise feature sit on it. It is not application API.
  *
- * <p>An enterprise build runs against any later DBOS Transact build of the same minor version, so
- * within a minor this interface only gains methods: none is changed or removed, and neither are the
- * types its methods take and return. DBOS Transact implements it over its internal classes, which
- * absorb their own changes behind it.
+ * <p>An enterprise release runs only against the DBOS Transact release of the same version; a
+ * milestone or release candidate also runs against later DBOS Transact builds of the same minor
+ * version. Within a minor this interface only gains methods: none is changed or removed, and
+ * neither are the types its methods take and return. DBOS Transact implements it over its internal
+ * classes, which absorb their own changes behind it.
  */
-public interface ConductorEngine {
+public interface EnterpriseEngine {
   /** The application name. */
   String appName();
 
@@ -41,7 +43,7 @@ public interface ConductorEngine {
   @Nullable Map<String, Object> executorMetadata();
 
   /**
-   * Recovers the pending workflows of the given executors.
+   * Recovers the pending workflows of the given executors, of every application version.
    *
    * @param executorIds the executors whose workflows to recover
    */
@@ -59,9 +61,13 @@ public interface ConductorEngine {
    * Resumes workflows.
    *
    * @param workflowIds the workflows to resume
-   * @param queueName the queue to resume them on; {@code null} means the internal queue
+   * @param queueName the queue to resume them on; {@code null} keeps each workflow's own queue, or
+   *     the internal queue for one that has none
+   * @param queuePartitionKey the partition to resume them in; {@code null} keeps each workflow's
+   *     own
    */
-  void resumeWorkflows(List<String> workflowIds, @Nullable String queueName);
+  void resumeWorkflows(
+      List<String> workflowIds, @Nullable String queueName, @Nullable String queuePartitionKey);
 
   /**
    * Deletes workflows.
@@ -90,12 +96,13 @@ public interface ConductorEngine {
    *
    * @param forks the forks to write
    * @param applicationVersion the forks' application version, or {@code null} for the originals'
-   * @param queueName the queue the forks are enqueued on, or {@code null} for DBOS's internal queue
-   * @param queuePartitionKey the forks' partition key on a partitioned queue, or {@code null}
+   * @param queueName the queue the forks are enqueued on, or {@code null} for each original's own,
+   *     or DBOS's internal queue if it had none
+   * @param queuePartitionKey the forks' partition key, or {@code null} for each original's own
    * @throws dev.dbos.transact.exceptions.DBOSNonExistentWorkflowException if a workflow does not
    *     exist
-   * @throws IllegalArgumentException if the queue is not registered, or the partition key does not
-   *     match whether the queue is partitioned
+   * @throws IllegalArgumentException if a queue is named but not registered, or a partition key is
+   *     given with a named queue that is not partitioned
    */
   void forkWorkflows(
       List<WorkflowFork> forks,
@@ -104,14 +111,34 @@ public interface ConductorEngine {
       @Nullable String queuePartitionKey);
 
   /**
-   * Rewinds a workflow.
+   * Rewinds workflows in one transaction, each from its own step and under its own ID: all of them
+   * are rewound, or none is. A workflow listed more than once is rewound once, from the step of its
+   * first listing.
    *
-   * @param workflowId the workflow to rewind
-   * @param startStep the step to rewind to
-   * @param options the rewind's options
-   * @return the rewound workflow's ID
+   * @param rewinds the rewinds to make
+   * @param options the version, queue and partition key to run the workflows with; each one left
+   *     {@code null} keeps every workflow's own, and a workflow with no queue of its own goes on
+   *     DBOS's internal queue
+   * @throws dev.dbos.transact.exceptions.DBOSNonExistentWorkflowException if a workflow does not
+   *     exist
+   * @throws IllegalStateException if a workflow is not in a terminal state, or changed status while
+   *     being rewound
+   * @throws IllegalArgumentException if a queue is named but not registered, or a partition key is
+   *     given with a named queue that is not partitioned
    */
-  String rewindWorkflow(String workflowId, int startStep, RewindOptions options);
+  void rewindWorkflows(List<WorkflowRewind> rewinds, RewindOptions options);
+
+  /**
+   * Checks, changing nothing, that every workflow can be rewound: it must exist and be in a
+   * terminal state. Fails as {@link #rewindWorkflows} does, naming the first workflow in the given
+   * order that cannot be rewound.
+   *
+   * @param workflowIds the workflows to check
+   * @throws dev.dbos.transact.exceptions.DBOSNonExistentWorkflowException if a workflow does not
+   *     exist
+   * @throws IllegalStateException if a workflow is not in a terminal state
+   */
+  void checkRewindable(List<String> workflowIds);
 
   /**
    * Lists workflows.
@@ -234,6 +261,63 @@ public interface ConductorEngine {
   /** The alert handler the application registered, or {@code null} if it registered none. */
   @Nullable AlertHandler alertHandler();
 
-  /** The system database, for the Conductor-only operations that run their own SQL. */
-  ConductorSystemDatabase systemDatabase();
+  /** The system database, for the enterprise operations that run their own SQL. */
+  EnterpriseSystemDatabase systemDatabase();
+
+  /**
+   * What a recv recorded under {@code stepId}, if it has run.
+   *
+   * @param workflowId the calling workflow
+   * @param stepId the step ID the recv is recorded under
+   * @param ownerXid the token of the execution making the call, which must still own the workflow
+   * @return what the recv recorded, or empty if it has not run
+   * @throws dev.dbos.transact.exceptions.DBOSWorkflowExecutionConflictException if {@code ownerXid}
+   *     no longer owns the workflow
+   */
+  Optional<RecordedRecv> recordedRecv(String workflowId, int stepId, String ownerXid);
+
+  /**
+   * The instant a recv's timeout runs out, recorded under {@code timeoutStepId} the first time and
+   * read back by every replay.
+   *
+   * @param workflowId the calling workflow
+   * @param timeoutStepId the step ID the recv's timeout is recorded under
+   * @param timeout how long the recv waits
+   * @param ownerXid the token of the execution making the call, which must still own the workflow
+   * @return the deadline, on the database's clock
+   */
+  Instant recvDeadline(String workflowId, int timeoutStepId, Duration timeout, String ownerXid);
+
+  /**
+   * The instant a sleep ends, recorded under {@code functionId} the first time and read back by
+   * every replay. A sleep whose end cannot be stored is refused, and the refusal recorded and
+   * thrown again on replay.
+   *
+   * @param workflowId the calling workflow
+   * @param functionId the step ID the sleep is recorded under
+   * @param duration how long the sleep lasts
+   * @param ownerXid the token of the execution making the call, which must still own the workflow
+   * @return the end of the sleep, on the database's clock
+   */
+  Instant sleepEnd(String workflowId, int functionId, Duration duration, String ownerXid);
+
+  /**
+   * The ordinary recv, which waits in this thread. Suspend mode falls back to it when a message is
+   * already waiting or the timeout has passed, so the step is recorded as any recv records it.
+   *
+   * @param workflowId the calling workflow
+   * @param stepId the step ID the recv is recorded under
+   * @param timeoutStepId the step ID the recv's timeout is recorded under
+   * @param topic the topic to receive on, or {@code null} for none
+   * @param timeout how long to wait for a message
+   * @param ownerXid the token of the execution making the call, which must still own the workflow
+   * @return the message, or {@code null} if none came in time
+   */
+  @Nullable Object recv(
+      String workflowId,
+      int stepId,
+      int timeoutStepId,
+      @Nullable String topic,
+      Duration timeout,
+      String ownerXid);
 }

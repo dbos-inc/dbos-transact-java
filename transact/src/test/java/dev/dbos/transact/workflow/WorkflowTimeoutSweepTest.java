@@ -178,13 +178,16 @@ public class WorkflowTimeoutSweepTest {
     var delayed = plant(WorkflowState.DELAYED, -1_000, APP);
     // Left PENDING by an executor that died: nothing is running it.
     var orphaned = plant(WorkflowState.PENDING, -1_000, APP);
-    var expected = Set.of(enqueued, delayed, orphaned);
+    // Suspended by another SDK, waiting on a message that may never come.
+    var suspended = plant(WorkflowState.SUSPENDED, -1_000, APP);
+    var expected = Set.of(enqueued, delayed, orphaned, suspended);
 
     assertEquals(expected, union(sweepUntilCancelled(expected, 1_000)));
     for (var id : expected) {
       var row = DBUtils.getWorkflowRow(dataSource, id);
       assertEquals(WorkflowState.CANCELLED.name(), row.status());
-      assertNull(row.queueName());
+      // The sweep keeps the queue a workflow was on, so a resume puts it back there.
+      assertEquals(id.equals(orphaned) ? null : "unlistened-queue", row.queueName());
       assertNull(row.deduplicationId());
       assertNotNull(row.completedAt(), "completed_at was not stamped");
     }

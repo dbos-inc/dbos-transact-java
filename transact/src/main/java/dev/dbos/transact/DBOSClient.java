@@ -16,6 +16,7 @@ import dev.dbos.transact.json.DBOSSerializer;
 import dev.dbos.transact.json.PortableWorkflowException;
 import dev.dbos.transact.json.SerializationUtil;
 import dev.dbos.transact.migrations.MigrationManager;
+import dev.dbos.transact.spi.WorkflowRewind;
 import dev.dbos.transact.workflow.ApplicationRowCounts;
 import dev.dbos.transact.workflow.Debouncer.DebounceIds;
 import dev.dbos.transact.workflow.DeduplicationHolder;
@@ -33,6 +34,7 @@ import dev.dbos.transact.workflow.Timeout;
 import dev.dbos.transact.workflow.VersionInfo;
 import dev.dbos.transact.workflow.WorkflowDelay;
 import dev.dbos.transact.workflow.WorkflowHandle;
+import dev.dbos.transact.workflow.WorkflowIdReusePolicy;
 import dev.dbos.transact.workflow.WorkflowSchedule;
 import dev.dbos.transact.workflow.WorkflowStatus;
 import dev.dbos.transact.workflow.internal.InternalWorkflows;
@@ -59,7 +61,7 @@ import org.jspecify.annotations.Nullable;
  *
  * <p>A client never migrates the system database, so every constructor checks that the schema it is
  * pointed at is already at {@link MigrationManager#latestMigrationVersion()} or later, and throws
- * if it is missing, unversioned, or too old.
+ * if it is missing, unversioned, too old, or sharded.
  */
 public class DBOSClient implements AutoCloseable {
   private class WorkflowHandleClient<T, E extends Exception> implements WorkflowHandle<T, E> {
@@ -323,7 +325,8 @@ public class DBOSClient implements AutoCloseable {
    * @param appVersion The application version to target for execution. Optional.
    * @param timeout The maximum duration the workflow may run before being canceled. Optional.
    * @param deadline The absolute time by which the workflow must start or complete. Optional.
-   * @param deduplicationId An optional ID to prevent duplicate enqueued workflows. Optional.
+   * @param deduplicationId An optional ID to prevent duplicate enqueued workflows, across every
+   *     partition of the queue. Optional.
    * @param priority The priority to assign; lower values are dequeued first. Optional.
    * @param queuePartitionKey The partition key for distributing workflows across queue partitions.
    *     Optional.
@@ -334,6 +337,7 @@ public class DBOSClient implements AutoCloseable {
    * @param authenticatedRoles The authenticated roles to associate with the workflow. Optional.
    * @param attributes Custom JSON-serializable attributes to attach to the workflow. Optional.
    * @param applicationName The application that owns the enqueued workflow. Optional.
+   * @param workflowIdReusePolicy What to do when a workflow with this ID already exists. Optional.
    */
   @Deprecated(since = "1.1", forRemoval = true)
   public record EnqueueOptions(
@@ -354,7 +358,8 @@ public class DBOSClient implements AutoCloseable {
       @Nullable String assumedRole,
       @Nullable List<String> authenticatedRoles,
       @Nullable Map<String, Object> attributes,
-      @Nullable String applicationName) {
+      @Nullable String applicationName,
+      @Nullable WorkflowIdReusePolicy workflowIdReusePolicy) {
 
     public EnqueueOptions {
       if (nullableIsEmpty(workflowName)) {
@@ -440,6 +445,7 @@ public class DBOSClient implements AutoCloseable {
           null,
           null,
           null,
+          null,
           null);
     }
 
@@ -483,6 +489,52 @@ public class DBOSClient implements AutoCloseable {
           assumedRole,
           authenticatedRoles,
           attributes,
+          null,
+          null);
+    }
+
+    /**
+     * Constructs options with no workflow ID reuse policy, which attaches to a workflow that
+     * already has this ID.
+     */
+    public EnqueueOptions(
+        @NonNull String workflowName,
+        @Nullable String className,
+        @Nullable String instanceName,
+        @NonNull String queueName,
+        @Nullable String workflowId,
+        @Nullable String appVersion,
+        @Nullable Duration timeout,
+        @Nullable Instant deadline,
+        @Nullable String deduplicationId,
+        @Nullable Integer priority,
+        @Nullable String queuePartitionKey,
+        @Nullable Duration delay,
+        @Nullable SerializationStrategy serialization,
+        @Nullable String authenticatedUser,
+        @Nullable String assumedRole,
+        @Nullable List<String> authenticatedRoles,
+        @Nullable Map<String, Object> attributes,
+        @Nullable String applicationName) {
+      this(
+          workflowName,
+          className,
+          instanceName,
+          queueName,
+          workflowId,
+          appVersion,
+          timeout,
+          deadline,
+          deduplicationId,
+          priority,
+          queuePartitionKey,
+          delay,
+          serialization,
+          authenticatedUser,
+          assumedRole,
+          authenticatedRoles,
+          attributes,
+          applicationName,
           null);
     }
 
@@ -493,6 +545,7 @@ public class DBOSClient implements AutoCloseable {
           className,
           null,
           queueName,
+          null,
           null,
           null,
           null,
@@ -534,7 +587,8 @@ public class DBOSClient implements AutoCloseable {
           this.assumedRole,
           this.authenticatedRoles,
           this.attributes,
-          this.applicationName);
+          this.applicationName,
+          this.workflowIdReusePolicy);
     }
 
     /**
@@ -563,7 +617,8 @@ public class DBOSClient implements AutoCloseable {
           this.assumedRole,
           this.authenticatedRoles,
           this.attributes,
-          this.applicationName);
+          this.applicationName,
+          this.workflowIdReusePolicy);
     }
 
     /**
@@ -594,7 +649,8 @@ public class DBOSClient implements AutoCloseable {
           this.assumedRole,
           this.authenticatedRoles,
           this.attributes,
-          this.applicationName);
+          this.applicationName,
+          this.workflowIdReusePolicy);
     }
 
     /**
@@ -623,7 +679,8 @@ public class DBOSClient implements AutoCloseable {
           this.assumedRole,
           this.authenticatedRoles,
           this.attributes,
-          this.applicationName);
+          this.applicationName,
+          this.workflowIdReusePolicy);
     }
 
     /**
@@ -652,12 +709,20 @@ public class DBOSClient implements AutoCloseable {
           this.assumedRole,
           this.authenticatedRoles,
           this.attributes,
-          this.applicationName);
+          this.applicationName,
+          this.workflowIdReusePolicy);
     }
 
     /**
      * Specify a queue deduplication ID for the workflow to be enqueued. Queue requests with the
      * same deduplication ID will be rejected.
+     *
+     * <p>Deduplication spans the whole queue, across its partitions: while a workflow enqueued with
+     * this ID is delayed, enqueued or running, another enqueue with the same ID is refused with
+     * {@link dev.dbos.transact.exceptions.DBOSQueueDuplicatedException}, whatever its partition
+     * key. The ID is released when that workflow completes, fails or is cancelled, or is resumed or
+     * rewound. To deduplicate within one partition, include the partition key in the ID, such as
+     * {@code "<partition>:<key>"}.
      *
      * @param deduplicationId Queue deduplication ID
      * @return New `EnqueueOptions` with the deduplication ID set
@@ -681,7 +746,8 @@ public class DBOSClient implements AutoCloseable {
           this.assumedRole,
           this.authenticatedRoles,
           this.attributes,
-          this.applicationName);
+          this.applicationName,
+          this.workflowIdReusePolicy);
     }
 
     /**
@@ -710,7 +776,8 @@ public class DBOSClient implements AutoCloseable {
           this.assumedRole,
           this.authenticatedRoles,
           this.attributes,
-          this.applicationName);
+          this.applicationName,
+          this.workflowIdReusePolicy);
     }
 
     /**
@@ -738,13 +805,15 @@ public class DBOSClient implements AutoCloseable {
           this.assumedRole,
           this.authenticatedRoles,
           this.attributes,
-          this.applicationName);
+          this.applicationName,
+          this.workflowIdReusePolicy);
     }
 
     /**
      * Creates a new EnqueueOptions instance with the specified queue partition key. The partition
      * key is used to determine which partition of the queue the workflow should be enqueued to,
-     * allowing for better load distribution and ordering guarantees.
+     * allowing for better load distribution and ordering guarantees. A deduplication ID still
+     * applies across every partition of the queue; see {@link #withDeduplicationId(String)}.
      *
      * @param partitionKey the partition key to use for queue partitioning, can be null
      * @return a new EnqueueOptions instance with the specified partition key
@@ -768,7 +837,8 @@ public class DBOSClient implements AutoCloseable {
           this.assumedRole,
           this.authenticatedRoles,
           this.attributes,
-          this.applicationName);
+          this.applicationName,
+          this.workflowIdReusePolicy);
     }
 
     /**
@@ -797,7 +867,8 @@ public class DBOSClient implements AutoCloseable {
           this.assumedRole,
           this.authenticatedRoles,
           this.attributes,
-          this.applicationName);
+          this.applicationName,
+          this.workflowIdReusePolicy);
     }
 
     /**
@@ -828,7 +899,8 @@ public class DBOSClient implements AutoCloseable {
           this.assumedRole,
           this.authenticatedRoles,
           this.attributes,
-          this.applicationName);
+          this.applicationName,
+          this.workflowIdReusePolicy);
     }
 
     /**
@@ -856,7 +928,8 @@ public class DBOSClient implements AutoCloseable {
           this.assumedRole,
           this.authenticatedRoles,
           this.attributes,
-          this.applicationName);
+          this.applicationName,
+          this.workflowIdReusePolicy);
     }
 
     /**
@@ -884,7 +957,8 @@ public class DBOSClient implements AutoCloseable {
           assumedRole,
           this.authenticatedRoles,
           this.attributes,
-          this.applicationName);
+          this.applicationName,
+          this.workflowIdReusePolicy);
     }
 
     /**
@@ -912,7 +986,8 @@ public class DBOSClient implements AutoCloseable {
           this.assumedRole,
           authenticatedRoles != null ? List.of(authenticatedRoles) : null,
           this.attributes,
-          this.applicationName);
+          this.applicationName,
+          this.workflowIdReusePolicy);
     }
 
     /**
@@ -942,7 +1017,8 @@ public class DBOSClient implements AutoCloseable {
           this.assumedRole,
           authenticatedRoles != null ? List.of(authenticatedRoles) : null,
           this.attributes,
-          this.applicationName);
+          this.applicationName,
+          this.workflowIdReusePolicy);
     }
 
     /**
@@ -972,7 +1048,8 @@ public class DBOSClient implements AutoCloseable {
           this.assumedRole,
           this.authenticatedRoles,
           attributes,
-          this.applicationName);
+          this.applicationName,
+          this.workflowIdReusePolicy);
     }
 
     /**
@@ -1004,7 +1081,40 @@ public class DBOSClient implements AutoCloseable {
           this.assumedRole,
           this.authenticatedRoles,
           this.attributes,
-          applicationName);
+          applicationName,
+          this.workflowIdReusePolicy);
+    }
+
+    /**
+     * Specify what enqueueing does when a workflow with this ID already exists.
+     *
+     * @param workflowIdReusePolicy {@link WorkflowIdReusePolicy#RETURN_EXISTING} (the default)
+     *     attaches to it, {@link WorkflowIdReusePolicy#REJECT} refuses with {@link
+     *     dev.dbos.transact.exceptions.DBOSWorkflowIdInUseException}
+     * @return New `EnqueueOptions` with the policy set
+     */
+    public @NonNull EnqueueOptions withWorkflowIdReusePolicy(
+        @Nullable WorkflowIdReusePolicy workflowIdReusePolicy) {
+      return new EnqueueOptions(
+          this.workflowName,
+          this.className,
+          this.instanceName,
+          this.queueName,
+          this.workflowId,
+          this.appVersion,
+          this.timeout,
+          this.deadline,
+          this.deduplicationId,
+          this.priority,
+          this.queuePartitionKey,
+          this.delay,
+          this.serialization,
+          this.authenticatedUser,
+          this.assumedRole,
+          this.authenticatedRoles,
+          this.attributes,
+          this.applicationName,
+          workflowIdReusePolicy);
     }
 
     dev.dbos.transact.EnqueueOptions toEnqueueOptions() {
@@ -1026,7 +1136,8 @@ public class DBOSClient implements AutoCloseable {
           assumedRole,
           authenticatedRoles,
           attributes,
-          applicationName);
+          applicationName,
+          workflowIdReusePolicy);
     }
   }
 
@@ -1367,6 +1478,7 @@ public class DBOSClient implements AutoCloseable {
       String className,
       @Nullable String instanceName,
       String queueName,
+      String qualifiedDeduplicationId,
       String deduplicationId,
       long delayUntilEpochMs,
       Object[] args,
@@ -1377,6 +1489,7 @@ public class DBOSClient implements AutoCloseable {
         className,
         instanceName,
         queueName,
+        qualifiedDeduplicationId,
         deduplicationId,
         delayUntilEpochMs,
         args,
@@ -1512,17 +1625,36 @@ public class DBOSClient implements AutoCloseable {
    * @param <E> Type of any checked exception thrown by the workflow
    * @param workflowId ID of the workflow to resume; must not be null
    * @param queueName optional queue name to enqueue the resumed workflow to; if null, the workflow
-   *     will be resumed in the default execution context
+   *     goes back on its own queue, or the internal queue if it has none
    * @return WorkflowHandle for the resumed workflow
    */
   public <T, E extends Exception> @NonNull WorkflowHandle<T, E> resumeWorkflow(
       @NonNull String workflowId, @Nullable String queueName) {
-    systemDatabase.resumeWorkflows(List.of(workflowId), queueName);
+    return resumeWorkflow(workflowId, queueName, null);
+  }
+
+  /**
+   * Resume a workflow starting from the step after the last complete step, on a given queue and in
+   * a given partition. The workflow will continue execution from where it left off, replaying any
+   * completed steps deterministically.
+   *
+   * @param <T> Type of the workflow's return value
+   * @param <E> Type of any checked exception thrown by the workflow
+   * @param workflowId ID of the workflow to resume; must not be null
+   * @param queueName optional queue name to enqueue the resumed workflow to; if null, the workflow
+   *     goes back on its own queue, or the internal queue if it has none
+   * @param queuePartitionKey optional partition to enqueue the resumed workflow in; if null, the
+   *     workflow keeps its own partition
+   * @return WorkflowHandle for the resumed workflow
+   */
+  public <T, E extends Exception> @NonNull WorkflowHandle<T, E> resumeWorkflow(
+      @NonNull String workflowId, @Nullable String queueName, @Nullable String queuePartitionKey) {
+    systemDatabase.resumeWorkflows(List.of(workflowId), queueName, queuePartitionKey);
     return retrieveWorkflow(workflowId);
   }
 
   /**
-   * Resume a workflow starting from the step after the last complete step using the default queue.
+   * Resume a workflow starting from the step after the last complete step, back on its own queue.
    * This method is equivalent to calling {@code resumeWorkflow(workflowId, null)}. The workflow
    * will continue execution from where it left off, replaying any completed steps
    * deterministically.
@@ -1538,8 +1670,8 @@ public class DBOSClient implements AutoCloseable {
   }
 
   /**
-   * Resume multiple workflows starting from the step after the last complete step for each workflow
-   * using the default queue. This method is equivalent to calling {@code
+   * Resume multiple workflows starting from the step after the last complete step for each
+   * workflow, each back on its own queue. This method is equivalent to calling {@code
    * resumeWorkflows(workflowIds, null)}. Each workflow will continue execution from where it left
    * off, replaying any completed steps deterministically.
    *
@@ -1558,13 +1690,32 @@ public class DBOSClient implements AutoCloseable {
    * any completed steps deterministically.
    *
    * @param workflowIds a list of workflow IDs to resume; must not be null
-   * @param queueName optional queue name to enqueue the resumed workflows to; if null, the
-   *     workflows will be resumed in the default execution context
+   * @param queueName optional queue name to enqueue the resumed workflows to; if null, each
+   *     workflow goes back on its own queue, or the internal queue if it has none
    * @return A list of handles to the resumed workflows
    */
   public @NonNull List<WorkflowHandle<Object, Exception>> resumeWorkflows(
       @NonNull List<String> workflowIds, @Nullable String queueName) {
-    systemDatabase.resumeWorkflows(workflowIds, queueName);
+    return resumeWorkflows(workflowIds, queueName, null);
+  }
+
+  /**
+   * Resume multiple workflows starting from the step after the last complete step for each
+   * workflow, on a given queue and in a given partition. Each workflow will continue execution from
+   * where it left off, replaying any completed steps deterministically.
+   *
+   * @param workflowIds a list of workflow IDs to resume; must not be null
+   * @param queueName optional queue name to enqueue the resumed workflows to; if null, each
+   *     workflow goes back on its own queue, or the internal queue if it has none
+   * @param queuePartitionKey optional partition to enqueue the resumed workflows in; if null, each
+   *     workflow keeps its own partition
+   * @return A list of handles to the resumed workflows
+   */
+  public @NonNull List<WorkflowHandle<Object, Exception>> resumeWorkflows(
+      @NonNull List<String> workflowIds,
+      @Nullable String queueName,
+      @Nullable String queuePartitionKey) {
+    systemDatabase.resumeWorkflows(workflowIds, queueName, queuePartitionKey);
     return workflowIds.stream().map(this::retrieveWorkflow).toList();
   }
 
@@ -1667,7 +1818,7 @@ public class DBOSClient implements AutoCloseable {
    */
   public <T, E extends Exception> @NonNull WorkflowHandle<T, E> rewindWorkflow(
       @NonNull String workflowId, int startStep, @NonNull RewindOptions options) {
-    systemDatabase.rewindWorkflow(workflowId, startStep, options);
+    systemDatabase.rewindWorkflows(List.of(new WorkflowRewind(workflowId, startStep)), options);
     return retrieveWorkflow(workflowId);
   }
 
@@ -2020,6 +2171,13 @@ public class DBOSClient implements AutoCloseable {
   /**
    * Update the configuration of a database-backed dynamic queue. Only fields that are present in
    * {@code options} are written; absent fields are left unchanged.
+   *
+   * <p>Setting {@code concurrency} or {@code workerConcurrency} to 0 pauses the queue: nothing more
+   * is dequeued from it until the limit is raised again. A narrower limit may not exceed a wider
+   * one, and the per-partition concurrency limits must be at least 1, so {@code workerConcurrency}
+   * can be 0 unless {@code partitionWorkerConcurrency} is set, and {@code concurrency} can be 0
+   * only if {@code workerConcurrency} is 0 or unset and neither per-partition concurrency limit is
+   * set.
    *
    * @param name Queue name
    * @param options Fields to update

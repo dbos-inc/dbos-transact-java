@@ -76,7 +76,30 @@ public final class DebugTriggers {
   // "DEBUG_TRIGGER_WORKFLOW_ENQUEUE";
   public static final String DEBUG_TRIGGER_STEP_COMMIT = "DEBUG_TRIGGER_STEP_COMMIT";
   public static final String DEBUG_TRIGGER_INITWF_COMMIT = "DEBUG_TRIGGER_INITWF_COMMIT";
+  // Before a durable sleep's wake time or a recv's or getEvent's deadline is first recorded. A
+  // prefix: the trigger's name is this followed by the workflow ID, so tests running at once each
+  // trip only their own workflow's.
+  public static final String DEBUG_TRIGGER_DURABLE_END_TIME_RECORD =
+      "DEBUG_TRIGGER_DURABLE_END_TIME_RECORD:";
+  // After a durable sleep's or deadline's clock reading is taken, before its recorded step is
+  // looked up. A prefix, as DEBUG_TRIGGER_DURABLE_END_TIME_RECORD is.
+  public static final String DEBUG_TRIGGER_DURABLE_END_TIME_LOOKUP =
+      "DEBUG_TRIGGER_DURABLE_END_TIME_LOOKUP:";
   // Inside a debouncer's takeover transaction, after it cancels a stranded debouncer workflow and
   // before it creates the promised workflow.
   public static final String DEBUG_TRIGGER_DEBOUNCE_TAKEOVER = "DEBUG_TRIGGER_DEBOUNCE_TAKEOVER";
+  // In startQueuedWorkflows after the candidate rows are locked, before they are marked PENDING.
+  public static final String DEBUG_TRIGGER_FIND_AND_MARK_AFTER_SELECT =
+      "DEBUG_TRIGGER_FIND_AND_MARK_AFTER_SELECT";
+  // In startQueuedPartitionedWorkflows inside a batch's transaction, before it takes its partition
+  // locks.
+  public static final String DEBUG_TRIGGER_PARTITIONED_DEQUEUE_BEFORE_LOCKS =
+      "DEBUG_TRIGGER_PARTITIONED_DEQUEUE_BEFORE_LOCKS";
+  // In startQueuedPartitionedWorkflows between a batch's head re-pick and its row lock.
+  public static final String DEBUG_TRIGGER_PARTITIONED_DEQUEUE_AFTER_CANDIDATES =
+      "DEBUG_TRIGGER_PARTITIONED_DEQUEUE_AFTER_CANDIDATES";
+  // In a batch rewind's transaction, after it reads the workflows' statuses and before it rewinds
+  // any of them.
+  public static final String DEBUG_TRIGGER_REWIND_AFTER_STATUS_READ =
+      "DEBUG_TRIGGER_REWIND_AFTER_STATUS_READ";
 }

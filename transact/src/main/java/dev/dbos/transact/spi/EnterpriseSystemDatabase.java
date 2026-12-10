@@ -1,5 +1,6 @@
-package dev.dbos.transact.conductor;
+package dev.dbos.transact.spi;
 
+import java.sql.Connection;
 import java.sql.SQLException;
 import java.util.Set;
 
@@ -8,14 +9,13 @@ import javax.sql.DataSource;
 import org.jspecify.annotations.Nullable;
 
 /**
- * The system database, for the Conductor-only operations {@code dev.dbos:transact-enterprise} runs
- * in SQL of its own. It is not application API, and it changes only as {@link ConductorEngine}
- * does.
+ * The system database, for the operations {@code dev.dbos:transact-enterprise} runs in SQL of its
+ * own. It is not application API, and it changes only as {@link EnterpriseEngine} does.
  *
  * <p>It hands out the means to run SQL, not an abstraction over the tables: that SQL addresses the
  * system database's tables directly and follows DBOS Transact's migrations.
  */
-public interface ConductorSystemDatabase {
+public interface EnterpriseSystemDatabase {
 
   /** Database work that may fail with {@link SQLException}. */
   @FunctionalInterface
@@ -31,6 +31,44 @@ public interface ConductorSystemDatabase {
    * it can be quoted as {@code "<schema>"} in SQL.
    */
   String schema();
+
+  /**
+   * Whether the system database is CockroachDB, which has no advisory locks: work that would take
+   * one to keep its processes from doing the same thing at once must run without it there.
+   */
+  boolean isCockroach();
+
+  /**
+   * Takes an advisory lock for the rest of {@code connection}'s transaction, if no other
+   * transaction holds it. The lock is named by {@code nameParts} and keyed as DBOS Transact keys
+   * its own advisory locks, so processes of every DBOS SDK that takes the lock contend for the same
+   * one. Not on CockroachDB, which has no advisory locks.
+   *
+   * @param connection a connection in a transaction
+   * @param nameParts the lock's name, such as what it guards followed by a schema and an
+   *     application name
+   * @return whether this transaction now holds the lock
+   * @throws SQLException if the database fails
+   */
+  boolean tryAdvisoryLock(Connection connection, String... nameParts) throws SQLException;
+
+  /**
+   * Locks the workflow's status row for the rest of {@code connection}'s transaction, and fails
+   * unless the execution holding {@code ownerXid} still owns the workflow. Work that changes the
+   * workflow in the same transaction then cannot race a hand-off to another execution.
+   *
+   * <p>The lock is {@code FOR NO KEY UPDATE}, which waits for other writers of the row but not for
+   * a send: a send's notification insert takes only the foreign key's {@code FOR KEY SHARE} on the
+   * row. Work that must exclude a concurrent send, such as suspending a recv, locks the row {@code
+   * FOR UPDATE} first.
+   *
+   * @param connection a connection in a transaction
+   * @param workflowId the workflow
+   * @param ownerXid the token of the execution that must still own the workflow
+   * @throws SQLException if the database fails
+   * @throws dev.dbos.transact.exceptions.DBOSWorkflowExecutionConflictException if it does not
+   */
+  void checkOwner(Connection connection, String workflowId, String ownerXid) throws SQLException;
 
   /**
    * Returns every descendant of a workflow: its children, their children, and so on. Runs once,

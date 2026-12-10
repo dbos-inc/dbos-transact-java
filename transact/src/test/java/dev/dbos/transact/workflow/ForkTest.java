@@ -373,12 +373,16 @@ public class ForkTest {
       assertEquals("hellohello", result);
     }
 
-    // specify partition key for default or custom non partitioned queue should throw
+    // A partition key cannot go with a named queue that is not partitioned.
     assertThrows(
         IllegalArgumentException.class,
         () ->
             dbos.forkWorkflow(
-                workflowId, 0, new ForkOptions().withQueuePartitionKey("test-part-key")));
+                workflowId,
+                0,
+                new ForkOptions()
+                    .withQueue(Constants.DBOS_INTERNAL_QUEUE)
+                    .withQueuePartitionKey("test-part-key")));
     assertThrows(
         IllegalArgumentException.class,
         () ->
@@ -386,12 +390,30 @@ public class ForkTest {
                 workflowId,
                 0,
                 new ForkOptions().withQueue(testQueue).withQueuePartitionKey("test-part-key")));
+  }
 
-    // not specify partition key for partitioned queue should throw
+  @Test
+  public void aForkThatNamesOnlyAQueueOrAKeyKeepsTheOther() throws Exception {
+    var original =
+        dbos.<String, RuntimeException>startWorkflow(
+            () -> proxy.simpleWorkflow("hello"),
+            new StartWorkflowOptions().withQueue(testPartitionQueue).withQueuePartitionKey("k"));
+    assertEquals("hellohello", original.getResult());
 
-    assertThrows(
-        IllegalArgumentException.class,
-        () -> dbos.forkWorkflow(workflowId, 0, new ForkOptions().withQueue(testPartitionQueue)));
+    // A partitioned queue named without a key takes the original's key.
+    var sameKey =
+        dbos.forkWorkflow(
+            original.workflowId(), 0, new ForkOptions().withQueue(testPartitionQueue));
+    assertEquals(testPartitionQueue, sameKey.getStatus().queueName());
+    assertEquals("k", sameKey.getStatus().queuePartitionKey());
+    assertEquals("hellohello", sameKey.getResult());
+
+    // A key alone moves the fork to that partition of the original's queue.
+    var otherKey =
+        dbos.forkWorkflow(original.workflowId(), 0, new ForkOptions().withQueuePartitionKey("k2"));
+    assertEquals(testPartitionQueue, otherKey.getStatus().queueName());
+    assertEquals("k2", otherKey.getStatus().queuePartitionKey());
+    assertEquals("hellohello", otherKey.getResult());
   }
 
   @Test
@@ -580,5 +602,90 @@ public class ForkTest {
     // Fork at 6: all 3 entries (v1, v2, sentinel) copied
     var fork6 = dbos.forkWorkflow(wfid, 6);
     assertEquals(3, DBUtils.getStreamEntries(dataSource, fork6.workflowId()).size());
+  }
+
+  /**
+   * Copied steps take statement time like the fork's status row, so retention never sees a fork's
+   * checkpoints as older than the fork.
+   */
+  @Test
+  public void forkStampsCopiedStepsNoEarlierThanTheFork() throws Exception {
+    var workflowId = "forkStamps-" + UUID.randomUUID();
+    try (var o = new WorkflowOptions(workflowId).setContext()) {
+      assertEquals("hellohello", proxy.simpleWorkflow("hello"));
+    }
+
+    String forkId;
+    if (PgContainer.USE_COCKROACH_DB) {
+      forkId = dbos.forkWorkflow(workflowId, 3).workflowId();
+    } else {
+      // Let the fork transaction's start fall behind the statement clock: the status insert
+      // sleeps before its row's created_at default is read.
+      try (var conn = dataSource.getConnection();
+          var stmt = conn.createStatement()) {
+        stmt.execute(
+            """
+            CREATE OR REPLACE FUNCTION "dbos".fork_stamp_lag() RETURNS trigger AS $$
+            BEGIN PERFORM pg_sleep(0.02); RETURN NULL; END $$ LANGUAGE plpgsql;
+            CREATE TRIGGER fork_stamp_lag BEFORE INSERT ON "dbos".workflow_status
+                FOR EACH STATEMENT EXECUTE FUNCTION "dbos".fork_stamp_lag();
+            """);
+      }
+      try {
+        forkId = dbos.forkWorkflow(workflowId, 3).workflowId();
+      } finally {
+        try (var conn = dataSource.getConnection();
+            var stmt = conn.createStatement()) {
+          stmt.execute(
+              """
+              DROP TRIGGER fork_stamp_lag ON "dbos".workflow_status;
+              DROP FUNCTION "dbos".fork_stamp_lag();
+              """);
+        }
+      }
+    }
+    assertEquals("hellohello", dbos.<String, RuntimeException>retrieveWorkflow(forkId).getResult());
+
+    try (var conn = dataSource.getConnection()) {
+      long createdAt;
+      try (var ps =
+          conn.prepareStatement(
+              "SELECT created_at FROM \"dbos\".workflow_status WHERE workflow_uuid = ?")) {
+        ps.setString(1, forkId);
+        try (var rs = ps.executeQuery()) {
+          assertTrue(rs.next());
+          createdAt = rs.getLong(1);
+        }
+      }
+      var original = 0;
+      try (var ps =
+          conn.prepareStatement(
+              "SELECT count(*) FROM \"dbos\".operation_outputs"
+                  + " WHERE workflow_uuid = ? AND function_id < 3")) {
+        ps.setString(1, workflowId);
+        try (var rs = ps.executeQuery()) {
+          assertTrue(rs.next());
+          original = rs.getInt(1);
+        }
+      }
+      var copied = new java.util.ArrayList<Long>();
+      try (var ps =
+          conn.prepareStatement(
+              "SELECT retention_timestamp FROM \"dbos\".operation_outputs"
+                  + " WHERE workflow_uuid = ? AND function_id < 3")) {
+        ps.setString(1, forkId);
+        try (var rs = ps.executeQuery()) {
+          while (rs.next()) {
+            copied.add(rs.getLong(1));
+          }
+        }
+      }
+      assertTrue(original > 0);
+      assertEquals(original, copied.size());
+      var earliest = copied.stream().mapToLong(Long::longValue).min().orElseThrow();
+      assertTrue(
+          earliest >= createdAt,
+          "copied step stamped %d, before the fork's created_at %d".formatted(earliest, createdAt));
+    }
   }
 }

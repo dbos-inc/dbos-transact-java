@@ -11,8 +11,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.clearInvocations;
 import static org.mockito.Mockito.mock;
-import static org.mockito.Mockito.times;
-import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.mockingDetails;
 import static org.mockito.Mockito.when;
 
 import dev.dbos.transact.Constants;
@@ -41,8 +40,10 @@ import java.io.PrintWriter;
 import java.lang.reflect.Proxy;
 import java.sql.Connection;
 import java.sql.DatabaseMetaData;
+import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.SQLFeatureNotSupportedException;
+import java.sql.Statement;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.ZoneId;
@@ -113,7 +114,7 @@ public class SystemDatabaseTest {
     for (var i = 0; i < 5; i++) {
       var wfid = "wfid-%d".formatted(i);
       var status = WorkflowStatusInternalBuilder.create(wfid).build();
-      sysdb.initWorkflowStatus(status, 5);
+      sysdb.initWorkflowStatus(status, 5, null);
     }
 
     var rows = DBUtils.getWorkflowRows(dataSource);
@@ -196,7 +197,7 @@ public class SystemDatabaseTest {
     for (var i = 0; i < 5; i++) {
       var wfid = "wfid-%d".formatted(i);
       var status = WorkflowStatusInternalBuilder.create(wfid).build();
-      sysdb.initWorkflowStatus(status, 5);
+      sysdb.initWorkflowStatus(status, 5, null);
     }
 
     sysdb.deleteWorkflows(List.of("wfid-0", "wfid-2", "wfid-4"), false);
@@ -211,10 +212,10 @@ public class SystemDatabaseTest {
   public void testCancelWorkflows() throws Exception {
     // Create workflows in different states
     for (var wfid : List.of("wf-pending-1", "wf-pending-2", "wf-pending-3")) {
-      sysdb.initWorkflowStatus(WorkflowStatusInternalBuilder.create(wfid).build(), 5);
+      sysdb.initWorkflowStatus(WorkflowStatusInternalBuilder.create(wfid).build(), 5, null);
     }
-    sysdb.initWorkflowStatus(WorkflowStatusInternalBuilder.create("wf-success").build(), 5);
-    sysdb.initWorkflowStatus(WorkflowStatusInternalBuilder.create("wf-error").build(), 5);
+    sysdb.initWorkflowStatus(WorkflowStatusInternalBuilder.create("wf-success").build(), 5, null);
+    sysdb.initWorkflowStatus(WorkflowStatusInternalBuilder.create("wf-error").build(), 5, null);
     DBUtils.setWorkflowState(dataSource, "wf-success", WorkflowState.SUCCESS.name());
     DBUtils.setWorkflowState(dataSource, "wf-error", WorkflowState.ERROR.name());
 
@@ -243,11 +244,11 @@ public class SystemDatabaseTest {
   List<String> insertResumableWorkflows() throws Exception {
     // Create workflows in different states
     for (var wfid : List.of("wf-cancelled-1", "wf-cancelled-2")) {
-      sysdb.initWorkflowStatus(WorkflowStatusInternalBuilder.create(wfid).build(), 5);
+      sysdb.initWorkflowStatus(WorkflowStatusInternalBuilder.create(wfid).build(), 5, null);
       DBUtils.setWorkflowState(dataSource, wfid, WorkflowState.CANCELLED.name());
     }
-    sysdb.initWorkflowStatus(WorkflowStatusInternalBuilder.create("wf-success").build(), 5);
-    sysdb.initWorkflowStatus(WorkflowStatusInternalBuilder.create("wf-error").build(), 5);
+    sysdb.initWorkflowStatus(WorkflowStatusInternalBuilder.create("wf-success").build(), 5, null);
+    sysdb.initWorkflowStatus(WorkflowStatusInternalBuilder.create("wf-error").build(), 5, null);
     DBUtils.setWorkflowState(dataSource, "wf-success", WorkflowState.SUCCESS.name());
     DBUtils.setWorkflowState(dataSource, "wf-error", WorkflowState.ERROR.name());
 
@@ -276,7 +277,7 @@ public class SystemDatabaseTest {
     long beforeResume = System.currentTimeMillis();
 
     // Resume all four IDs in one call
-    sysdb.resumeWorkflows(workflowIds, null);
+    sysdb.resumeWorkflows(workflowIds, null, null);
 
     // CANCELLED ones become ENQUEUED; updated_at advances; deadline and completed_at are cleared
     for (var wfid : List.of("wf-cancelled-1", "wf-cancelled-2")) {
@@ -302,7 +303,7 @@ public class SystemDatabaseTest {
     long beforeResume = System.currentTimeMillis();
 
     // Resume all four IDs in one call
-    sysdb.resumeWorkflows(workflowIds, "customQueue");
+    sysdb.resumeWorkflows(workflowIds, "customQueue", null);
 
     // CANCELLED ones become ENQUEUED; updated_at advances; deadline and completed_at are cleared
     for (var wfid : List.of("wf-cancelled-1", "wf-cancelled-2")) {
@@ -323,7 +324,7 @@ public class SystemDatabaseTest {
 
   @Test
   public void testCancelWorkflowsNullInList() throws Exception {
-    sysdb.initWorkflowStatus(WorkflowStatusInternalBuilder.create("wf-id").build(), 5);
+    sysdb.initWorkflowStatus(WorkflowStatusInternalBuilder.create("wf-id").build(), 5, null);
 
     long beforeCancel = System.currentTimeMillis();
     sysdb.cancelWorkflows(Arrays.asList("wf-id", null), false);
@@ -336,18 +337,21 @@ public class SystemDatabaseTest {
   @Test
   public void testCancelWorkflowsWithChildren() throws Exception {
     // Build a 3-level tree: parent -> 3 children -> 2 grandchildren each
-    sysdb.initWorkflowStatus(WorkflowStatusInternalBuilder.create("parent").build(), 5);
+    sysdb.initWorkflowStatus(WorkflowStatusInternalBuilder.create("parent").build(), 5, null);
 
     for (var i = 0; i < 3; i++) {
       var childId = "child-%d".formatted(i);
       sysdb.initWorkflowStatus(
-          WorkflowStatusInternalBuilder.create(childId).parentWorkflowId("parent").build(), 5);
+          WorkflowStatusInternalBuilder.create(childId).parentWorkflowId("parent").build(),
+          5,
+          null);
 
       for (var j = 0; j < 2; j++) {
         var grandchildId = "grandchild-%d-%d".formatted(i, j);
         sysdb.initWorkflowStatus(
             WorkflowStatusInternalBuilder.create(grandchildId).parentWorkflowId(childId).build(),
-            5);
+            5,
+            null);
       }
     }
 
@@ -387,11 +391,11 @@ public class SystemDatabaseTest {
 
   @Test
   public void testResumeWorkflowsNullInList() throws Exception {
-    sysdb.initWorkflowStatus(WorkflowStatusInternalBuilder.create("wf-id").build(), 5);
+    sysdb.initWorkflowStatus(WorkflowStatusInternalBuilder.create("wf-id").build(), 5, null);
     DBUtils.setWorkflowState(dataSource, "wf-id", WorkflowState.CANCELLED.name());
 
     long beforeResume = System.currentTimeMillis();
-    sysdb.resumeWorkflows(Arrays.asList("wf-id", null), null);
+    sysdb.resumeWorkflows(Arrays.asList("wf-id", null), null, null);
 
     var row = DBUtils.getWorkflowRow(dataSource, "wf-id");
     assertEquals(WorkflowState.ENQUEUED.name(), row.status());
@@ -401,7 +405,7 @@ public class SystemDatabaseTest {
 
   @Test
   public void testDeleteWorkflowsNullInList() throws Exception {
-    sysdb.initWorkflowStatus(WorkflowStatusInternalBuilder.create("wf-id").build(), 5);
+    sysdb.initWorkflowStatus(WorkflowStatusInternalBuilder.create("wf-id").build(), 5, null);
 
     sysdb.deleteWorkflows(Arrays.asList("wf-id", null), false);
 
@@ -413,13 +417,13 @@ public class SystemDatabaseTest {
     for (var i = 0; i < 5; i++) {
       var wfid = "wfid-%d".formatted(i);
       var status = WorkflowStatusInternalBuilder.create(wfid).build();
-      sysdb.initWorkflowStatus(status, 5);
+      sysdb.initWorkflowStatus(status, 5, null);
     }
 
     for (var i = 0; i < 5; i++) {
       var wfid = "childwfid-%d".formatted(i);
       sysdb.initWorkflowStatus(
-          WorkflowStatusInternalBuilder.create(wfid).parentWorkflowId("wfid-2").build(), 5);
+          WorkflowStatusInternalBuilder.create(wfid).parentWorkflowId("wfid-2").build(), 5, null);
     }
 
     for (var i = 0; i < 5; i++) {
@@ -428,7 +432,8 @@ public class SystemDatabaseTest {
           WorkflowStatusInternalBuilder.create(wfid)
               .parentWorkflowId("childwfid-%d".formatted(i))
               .build(),
-          5);
+          5,
+          null);
     }
 
     var children = sysdb.getWorkflowChildren("wfid-2");
@@ -452,14 +457,14 @@ public class SystemDatabaseTest {
             .build();
 
     // Only the queue's claim counts a dispatch, so repeating the status upsert does not.
-    var first = sysdb.initWorkflowStatus(status, 5);
+    var first = sysdb.initWorkflowStatus(status, 5, null);
     assertEquals(WorkflowState.PENDING, first.status());
     assertTrue(first.shouldExecuteOnThisExecutor());
     assertEquals(1, DBUtils.getWorkflowRow(dataSource, wfid).recoveryAttempts());
 
     for (var i = 0; i < 5; i++) {
       // A caller that is not the row's first writer polls for the outcome instead of running it.
-      assertFalse(sysdb.initWorkflowStatus(status, 5).shouldExecuteOnThisExecutor());
+      assertFalse(sysdb.initWorkflowStatus(status, 5, null).shouldExecuteOnThisExecutor());
       var repeated = DBUtils.getWorkflowRow(dataSource, wfid);
       assertEquals(WorkflowState.PENDING.name(), repeated.status());
       assertEquals(1, repeated.recoveryAttempts());
@@ -501,7 +506,7 @@ public class SystemDatabaseTest {
             .appVersion(appVersion)
             .build();
 
-    assertEquals(WorkflowState.ENQUEUED, sysdb.initWorkflowStatus(status, 5).status());
+    assertEquals(WorkflowState.ENQUEUED, sysdb.initWorkflowStatus(status, 5, null).status());
     assertEquals(0, DBUtils.getWorkflowRow(dataSource, wfid).recoveryAttempts());
 
     // Poll the claim, as the queue service does, rather than asserting on one pass. The claim
@@ -516,8 +521,10 @@ public class SystemDatabaseTest {
     long deadline = System.currentTimeMillis() + 5_000;
     while (claimed.isEmpty() && System.currentTimeMillis() < deadline) {
       claimed =
-          sysdb.startQueuedWorkflows(
-              queue, Constants.DEFAULT_EXECUTORID, appVersion, null, 0, 0, "test-claim");
+          sysdb
+              .startQueuedWorkflows(
+                  queue, Constants.DEFAULT_EXECUTORID, appVersion, null, 0, 0, "test-claim")
+              .workflowIds();
       if (claimed.isEmpty()) Thread.sleep(100);
     }
     assertEquals(List.of(wfid), claimed);
@@ -525,6 +532,129 @@ public class SystemDatabaseTest {
     var row = DBUtils.getWorkflowRow(dataSource, wfid);
     assertEquals(WorkflowState.PENDING.name(), row.status());
     assertEquals(1, row.recoveryAttempts(), "the claim must count this dispatch");
+  }
+
+  @Test
+  public void aStoredRateLimitNoWriteAcceptsHasADefinedMeaning() throws Exception {
+    // A queue is loaded as its row stands, so the dequeue meets limits no write stores. A window
+    // of no length counts no earlier starts, so each claim may take up to the max; a max of 0
+    // leaves no room whatever the window.
+    var appVersion = "v-stored-rate-limits";
+    var noWindow =
+        new Queue(
+            "no-window-q",
+            null,
+            null,
+            false,
+            false,
+            new Queue.RateLimit(2, Duration.ZERO),
+            Queue.DEFAULT_POLLING_INTERVAL,
+            null);
+    var noMax =
+        new Queue(
+            "no-max-q",
+            null,
+            null,
+            false,
+            false,
+            new Queue.RateLimit(0, Duration.ofSeconds(60)),
+            Queue.DEFAULT_POLLING_INTERVAL,
+            null);
+    for (var queue : List.of(noWindow, noMax)) {
+      for (int i = 0; i < 3; i++) {
+        var status =
+            WorkflowStatusInternalBuilder.create(queue.name() + "-" + i)
+                .workflowName("wf-name")
+                .inputs("wf-inputs")
+                .queueName(queue.name())
+                .appVersion(appVersion)
+                .build();
+        assertEquals(WorkflowState.ENQUEUED, sysdb.initWorkflowStatus(status, 5, null).status());
+      }
+    }
+
+    // Polled, as in theClaimCountsTheDispatch, collecting each claim that takes anything. The
+    // first takes the max, and the queue is not stuck: the next takes the rest.
+    var claims = new ArrayList<List<String>>();
+    int claimed = 0;
+    long deadline = System.currentTimeMillis() + 5_000;
+    while (claimed < 3 && System.currentTimeMillis() < deadline) {
+      var batch =
+          sysdb
+              .startQueuedWorkflows(
+                  noWindow, Constants.DEFAULT_EXECUTORID, appVersion, null, 0, 0, "test-claim")
+              .workflowIds();
+      if (batch.isEmpty()) {
+        Thread.sleep(100);
+      } else {
+        claims.add(batch);
+        claimed += batch.size();
+      }
+    }
+    assertEquals(2, claims.get(0).size(), claims.toString());
+    assertEquals(3, claimed, claims.toString());
+
+    assertEquals(
+        List.of(),
+        sysdb
+            .startQueuedWorkflows(
+                noMax, Constants.DEFAULT_EXECUTORID, appVersion, null, 0, 0, "test-claim")
+            .workflowIds());
+  }
+
+  @Test
+  public void aStoredMinimumConcurrencyLeavesNoRoom() throws Exception {
+    // A concurrency limit of Integer.MIN_VALUE, stored by no write but loaded as it stands, less
+    // the pending count must leave no room rather than wrap around to a large one.
+    var appVersion = "v-min-concurrency";
+    for (boolean perPartition : List.of(false, true)) {
+      var name = perPartition ? "min-partition-concurrency-q" : "min-concurrency-q";
+      var partition = perPartition ? "p" : null;
+      for (int i = 0; i < 2; i++) {
+        var status =
+            WorkflowStatusInternalBuilder.create(name + "-" + i)
+                .workflowName("wf-name")
+                .inputs("wf-inputs")
+                .queueName(name)
+                .queuePartitionKey(partition)
+                .appVersion(appVersion)
+                .build();
+        assertEquals(WorkflowState.ENQUEUED, sysdb.initWorkflowStatus(status, 5, null).status());
+      }
+
+      // One is claimed under a limit of 1, so one is PENDING when the stored limit is applied.
+      var limitOne = concurrencyLimited(name, perPartition, 1);
+      assertEquals(
+          1,
+          sysdb
+              .startQueuedWorkflows(
+                  limitOne, Constants.DEFAULT_EXECUTORID, appVersion, partition, 0, 0, "test-claim")
+              .workflowIds()
+              .size());
+      var stored = concurrencyLimited(name, perPartition, Integer.MIN_VALUE);
+      assertEquals(
+          List.of(),
+          sysdb
+              .startQueuedWorkflows(
+                  stored, Constants.DEFAULT_EXECUTORID, appVersion, partition, 0, 0, "test-claim")
+              .workflowIds(),
+          name);
+    }
+  }
+
+  private static Queue concurrencyLimited(String name, boolean perPartition, int limit) {
+    return new Queue(
+        name,
+        perPartition ? null : limit,
+        null,
+        false,
+        false,
+        null,
+        perPartition ? limit : null,
+        null,
+        null,
+        Queue.DEFAULT_POLLING_INTERVAL,
+        null);
   }
 
   @Test
@@ -560,15 +690,17 @@ public class SystemDatabaseTest {
             .appVersion(appVersion)
             .timeout(Duration.ofMillis(60_000))
             .build();
-    assertEquals(WorkflowState.ENQUEUED, sysdb.initWorkflowStatus(ordinary, 5).status());
+    assertEquals(WorkflowState.ENQUEUED, sysdb.initWorkflowStatus(ordinary, 5, null).status());
 
     // Polled, as in theClaimCountsTheDispatch.
     var claimed = new ArrayList<String>();
     long deadline = System.currentTimeMillis() + 5_000;
     while (claimed.size() < 2 && System.currentTimeMillis() < deadline) {
       var batch =
-          sysdb.startQueuedWorkflows(
-              queue, Constants.DEFAULT_EXECUTORID, appVersion, null, 0, 0, "test-claim");
+          sysdb
+              .startQueuedWorkflows(
+                  queue, Constants.DEFAULT_EXECUTORID, appVersion, null, 0, 0, "test-claim")
+              .workflowIds();
       claimed.addAll(batch);
       if (batch.isEmpty()) Thread.sleep(100);
     }
@@ -591,7 +723,7 @@ public class SystemDatabaseTest {
             .inputs("wf-inputs")
             .timeout(Duration.ofMillis(Long.MAX_VALUE - 1000))
             .build();
-    assertEquals(WorkflowState.PENDING, sysdb.initWorkflowStatus(nearMax, 5).status());
+    assertEquals(WorkflowState.PENDING, sysdb.initWorkflowStatus(nearMax, 5, null).status());
     var nearMaxRow = DBUtils.getWorkflowRow(dataSource, "near-max-direct");
     assertEquals(Long.MAX_VALUE - 1000, nearMaxRow.timeoutMs());
     assertEquals(Long.MAX_VALUE, nearMaxRow.deadlineEpochMs());
@@ -603,7 +735,7 @@ public class SystemDatabaseTest {
             .inputs("wf-inputs")
             .timeout(Duration.ofMillis(60_000))
             .build();
-    assertEquals(WorkflowState.PENDING, sysdb.initWorkflowStatus(ordinary, 5).status());
+    assertEquals(WorkflowState.PENDING, sysdb.initWorkflowStatus(ordinary, 5, null).status());
     var ordinaryRow = DBUtils.getWorkflowRow(dataSource, "ordinary-direct");
     assertEquals(ordinaryRow.createdAt() + 60_000L, ordinaryRow.deadlineEpochMs());
 
@@ -612,7 +744,7 @@ public class SystemDatabaseTest {
             .workflowName("wf-name")
             .inputs("wf-inputs")
             .build();
-    assertEquals(WorkflowState.PENDING, sysdb.initWorkflowStatus(untimed, 5).status());
+    assertEquals(WorkflowState.PENDING, sysdb.initWorkflowStatus(untimed, 5, null).status());
     assertNull(DBUtils.getWorkflowRow(dataSource, "untimed-direct").deadlineEpochMs());
   }
 
@@ -626,14 +758,14 @@ public class SystemDatabaseTest {
             .queueName("queue-name")
             .deduplicationId("dedupe-id");
 
-    var result1 = sysdb.initWorkflowStatus(builder.build(), 5);
+    var result1 = sysdb.initWorkflowStatus(builder.build(), 5, null);
     assertEquals(WorkflowState.ENQUEUED, result1.status());
     assertNull(result1.deadline());
 
     var before = DBUtils.getWorkflowRow(dataSource, wfid);
     assertThrows(
         DBOSQueueDuplicatedException.class,
-        () -> sysdb.initWorkflowStatus(builder.workflowId("wfid-2").build(), 5));
+        () -> sysdb.initWorkflowStatus(builder.workflowId("wfid-2").build(), 5, null));
     var after = DBUtils.getWorkflowRow(dataSource, wfid);
 
     assertTrue(before.equals(after));
@@ -691,6 +823,26 @@ public class SystemDatabaseTest {
     assertThrows(RuntimeException.class, () -> sysdb.createSchedule(makeSchedule("sched-dup")));
   }
 
+  /**
+   * A PostgreSQL connection whose every statement fails with {@code failure}, except the one {@code
+   * SELECT version()} that {@link SystemDatabase}'s constructor asks to tell it from CockroachDB.
+   */
+  private static Connection postgresConnectionFailingAfterVersion(SQLException failure)
+      throws SQLException {
+    var meta = mock(DatabaseMetaData.class);
+    when(meta.getDatabaseProductName()).thenReturn("PostgreSQL");
+    var version = mock(ResultSet.class);
+    when(version.next()).thenReturn(true);
+    when(version.getString(1)).thenReturn("PostgreSQL 16.0");
+    var versionStatement = mock(Statement.class);
+    when(versionStatement.executeQuery(anyString())).thenReturn(version);
+    var conn = mock(Connection.class);
+    when(conn.getMetaData()).thenReturn(meta);
+    when(conn.prepareStatement(anyString())).thenThrow(failure);
+    when(conn.createStatement()).thenReturn(versionStatement).thenThrow(failure);
+    return conn;
+  }
+
   @Test
   @DisplayName("dbRetry hands a non-retryable failure back as a typed, chained exception")
   public void dbRetryThrowsTypedOnANonRetryableFailure() throws SQLException {
@@ -699,12 +851,7 @@ public class SystemDatabaseTest {
     // state dbRetry retries, so it takes the terminal path on the first attempt and the test
     // does not sit through any backoff.
     var failure = new SQLException("relation \"dbos.workflow_schedules\" does not exist", "42P01");
-    var meta = mock(DatabaseMetaData.class);
-    when(meta.getDatabaseProductName()).thenReturn("PostgreSQL");
-    var conn = mock(Connection.class);
-    when(conn.getMetaData()).thenReturn(meta);
-    when(conn.prepareStatement(anyString())).thenThrow(failure);
-    when(conn.createStatement()).thenThrow(failure);
+    var conn = postgresConnectionFailingAfterVersion(failure);
     var ds = mock(DataSource.class);
     when(ds.getConnection()).thenReturn(conn);
 
@@ -726,12 +873,7 @@ public class SystemDatabaseTest {
     // database stayed down. 08006 is a state dbRetry retries forever, so a regression hangs here
     // until the timeout rather than passing.
     var failure = new SQLException("connection failure", "08006");
-    var meta = mock(DatabaseMetaData.class);
-    when(meta.getDatabaseProductName()).thenReturn("PostgreSQL");
-    var conn = mock(Connection.class);
-    when(conn.getMetaData()).thenReturn(meta);
-    when(conn.prepareStatement(anyString())).thenThrow(failure);
-    when(conn.createStatement()).thenThrow(failure);
+    var conn = postgresConnectionFailingAfterVersion(failure);
     var ds = mock(DataSource.class);
     when(ds.getConnection()).thenReturn(conn);
     var partitioned =
@@ -758,7 +900,14 @@ public class SystemDatabaseTest {
         clearInvocations(conn);
         var thrown = assertThrows(DBOSSystemDatabaseException.class, poll::run);
         assertSame(failure, thrown.getCause());
-        verify(conn, times(1)).prepareStatement(anyString());
+        // Counting plain statements too, so a probe of which database this is would show up.
+        assertEquals(
+            1,
+            mockingDetails(conn).getInvocations().stream()
+                .map(invocation -> invocation.getMethod().getName())
+                .filter(name -> name.equals("prepareStatement") || name.equals("createStatement"))
+                .count(),
+            "the poll must issue its first statement once, without retrying it");
       }
     }
   }
@@ -961,7 +1110,7 @@ public class SystemDatabaseTest {
             .build();
 
     // Insert into database
-    sysdb.initWorkflowStatus(status, null);
+    sysdb.initWorkflowStatus(status, null, null);
 
     // Retrieve via SystemDatabase API and validate object mapping
     var retrievedStatus = sysdb.getWorkflowStatus(workflowId);
@@ -1001,7 +1150,7 @@ public class SystemDatabaseTest {
             .build();
 
     // Insert into database
-    sysdb.initWorkflowStatus(status, null);
+    sysdb.initWorkflowStatus(status, null, null);
 
     // Retrieve via SystemDatabase API and validate null handling
     var retrievedStatus = sysdb.getWorkflowStatus(workflowId);
@@ -1036,7 +1185,7 @@ public class SystemDatabaseTest {
             .build();
 
     // Insert into database
-    sysdb.initWorkflowStatus(status, null);
+    sysdb.initWorkflowStatus(status, null, null);
 
     // Retrieve via SystemDatabase API and validate empty list handling
     var retrievedStatus = sysdb.getWorkflowStatus(workflowId);
@@ -1071,7 +1220,7 @@ public class SystemDatabaseTest {
             .build();
 
     // Insert original workflow into database
-    sysdb.initWorkflowStatus(originalStatus, null);
+    sysdb.initWorkflowStatus(originalStatus, null, null);
 
     // Verify original workflow has correct authentication fields
     var originalRetrieved = sysdb.getWorkflowStatus(originalWorkflowId);
@@ -1133,7 +1282,7 @@ public class SystemDatabaseTest {
             .build();
 
     // Insert original workflow into database
-    sysdb.initWorkflowStatus(originalStatus, null);
+    sysdb.initWorkflowStatus(originalStatus, null, null);
 
     // Fork the workflow
     var forkOptions = new ForkOptions().withApplicationVersion("1.0.0");
@@ -1181,7 +1330,7 @@ public class SystemDatabaseTest {
             .build();
 
     // Insert original workflow into database
-    sysdb.initWorkflowStatus(originalStatus, null);
+    sysdb.initWorkflowStatus(originalStatus, null, null);
 
     // Verify original workflow has correct authentication fields including empty roles
     var originalRetrieved = sysdb.getWorkflowStatus(originalWorkflowId);
@@ -1233,7 +1382,7 @@ public class SystemDatabaseTest {
   public void testWriteStreamAndReadStream() throws Exception {
     String workflowId = "stream-wf-1";
     var status = WorkflowStatusInternalBuilder.create(workflowId).build();
-    sysdb.initWorkflowStatus(status, 5);
+    sysdb.initWorkflowStatus(status, 5, null);
     int functionId = 1;
 
     sysdb.writeStreamFromStep(
@@ -1262,7 +1411,7 @@ public class SystemDatabaseTest {
   public void testWriteStreamFromWorkflow() throws Exception {
     String workflowId = "stream-wf-2";
     var status = WorkflowStatusInternalBuilder.create(workflowId).build();
-    sysdb.initWorkflowStatus(status, 5);
+    sysdb.initWorkflowStatus(status, 5, null);
     int functionId = 1;
 
     sysdb.writeStreamFromWorkflow(
@@ -1281,7 +1430,7 @@ public class SystemDatabaseTest {
   public void testCloseStream() throws Exception {
     String workflowId = "stream-wf-3";
     var status = WorkflowStatusInternalBuilder.create(workflowId).build();
-    sysdb.initWorkflowStatus(status, 5);
+    sysdb.initWorkflowStatus(status, 5, null);
 
     sysdb.writeStreamFromWorkflow(
         workflowId,
@@ -1302,11 +1451,12 @@ public class SystemDatabaseTest {
     // reader makes one more pass before ending the stream.
     String workflowId = "stream-wf-drain";
     var status = WorkflowStatusInternalBuilder.create(workflowId).build();
-    sysdb.initWorkflowStatus(status, 5);
+    sysdb.initWorkflowStatus(status, 5, null);
     sysdb.recordWorkflowOutput(workflowId, null, DBTestAccess.takeOwnership(sysdb, workflowId));
 
     var ctx =
-        new DbContext(dataSource, "dbos", null, () -> false, null, null, new PollingLimiter(0));
+        new DbContext(
+            dataSource, "dbos", null, () -> false, null, null, new PollingLimiter(0), false);
     var signals = new SignalMap();
     var passes = new AtomicInteger();
 
@@ -1339,7 +1489,7 @@ public class SystemDatabaseTest {
   public void testReadStreamEndsWhenTheDrainPassFindsNothing() throws Exception {
     String workflowId = "stream-wf-drain-empty";
     var status = WorkflowStatusInternalBuilder.create(workflowId).build();
-    sysdb.initWorkflowStatus(status, 5);
+    sysdb.initWorkflowStatus(status, 5, null);
     sysdb.recordWorkflowOutput(workflowId, null, DBTestAccess.takeOwnership(sysdb, workflowId));
 
     assertEquals(SystemDatabase.END_OF_STREAM, sysdb.readStream(workflowId, "key1", 0));
@@ -1349,7 +1499,7 @@ public class SystemDatabaseTest {
   public void testReadStreamNotFound() throws Exception {
     String workflowId = "stream-wf-5";
     var status = WorkflowStatusInternalBuilder.create(workflowId).build();
-    sysdb.initWorkflowStatus(status, 5);
+    sysdb.initWorkflowStatus(status, 5, null);
 
     DBUtils.setWorkflowState(dataSource, workflowId, WorkflowState.SUCCESS.name());
     assertEquals(SystemDatabase.END_OF_STREAM, sysdb.readStream(workflowId, "key", 0));
@@ -1362,7 +1512,7 @@ public class SystemDatabaseTest {
         NullPointerException.class,
         () -> {
           var status = WorkflowStatusInternalBuilder.create(null).build();
-          sysdb.initWorkflowStatus(status, null);
+          sysdb.initWorkflowStatus(status, null, null);
         });
   }
 
@@ -1373,7 +1523,7 @@ public class SystemDatabaseTest {
         IllegalArgumentException.class,
         () -> {
           var status = WorkflowStatusInternalBuilder.create("test-wf-1").workflowName("").build();
-          sysdb.initWorkflowStatus(status, null);
+          sysdb.initWorkflowStatus(status, null, null);
         });
 
     // Test empty className
@@ -1381,7 +1531,7 @@ public class SystemDatabaseTest {
         IllegalArgumentException.class,
         () -> {
           var status = WorkflowStatusInternalBuilder.create("test-wf-2").className("").build();
-          sysdb.initWorkflowStatus(status, null);
+          sysdb.initWorkflowStatus(status, null, null);
         });
 
     // Test empty instanceName
@@ -1389,7 +1539,7 @@ public class SystemDatabaseTest {
         IllegalArgumentException.class,
         () -> {
           var status = WorkflowStatusInternalBuilder.create("test-wf-3").instanceName("").build();
-          sysdb.initWorkflowStatus(status, null);
+          sysdb.initWorkflowStatus(status, null, null);
         });
 
     // Test empty queueName
@@ -1397,7 +1547,7 @@ public class SystemDatabaseTest {
         IllegalArgumentException.class,
         () -> {
           var status = WorkflowStatusInternalBuilder.create("test-wf-4").queueName("").build();
-          sysdb.initWorkflowStatus(status, null);
+          sysdb.initWorkflowStatus(status, null, null);
         });
 
     // Test empty deduplicationId
@@ -1406,7 +1556,7 @@ public class SystemDatabaseTest {
         () -> {
           var status =
               WorkflowStatusInternalBuilder.create("test-wf-5").deduplicationId("").build();
-          sysdb.initWorkflowStatus(status, null);
+          sysdb.initWorkflowStatus(status, null, null);
         });
 
     // Test empty queuePartitionKey
@@ -1415,7 +1565,7 @@ public class SystemDatabaseTest {
         () -> {
           var status =
               WorkflowStatusInternalBuilder.create("test-wf-6").queuePartitionKey("").build();
-          sysdb.initWorkflowStatus(status, null);
+          sysdb.initWorkflowStatus(status, null, null);
         });
   }
 
@@ -1433,7 +1583,7 @@ public class SystemDatabaseTest {
             .build();
 
     // This should not throw an exception
-    var result = sysdb.initWorkflowStatus(status, null);
+    var result = sysdb.initWorkflowStatus(status, null, null);
     assertEquals(WorkflowState.PENDING, result.status());
   }
 
@@ -1451,7 +1601,7 @@ public class SystemDatabaseTest {
             .build();
 
     // This should not throw an exception
-    var result = sysdb.initWorkflowStatus(status, null);
+    var result = sysdb.initWorkflowStatus(status, null, null);
     assertEquals(WorkflowState.ENQUEUED, result.status());
 
     // Verify the values were stored correctly
@@ -1518,7 +1668,8 @@ public class SystemDatabaseTest {
   @Test
   public void testInitWorkflowStatusStateNoQueue() throws Exception {
     var wfid = "wf-state-no-queue";
-    var result = sysdb.initWorkflowStatus(WorkflowStatusInternalBuilder.create(wfid).build(), 5);
+    var result =
+        sysdb.initWorkflowStatus(WorkflowStatusInternalBuilder.create(wfid).build(), 5, null);
     assertEquals(WorkflowState.PENDING, result.status());
     var row = DBUtils.getWorkflowRow(dataSource, wfid);
     assertEquals(WorkflowState.PENDING.name(), row.status());
@@ -1530,7 +1681,7 @@ public class SystemDatabaseTest {
     var wfid = "wf-state-queue-no-delay";
     var result =
         sysdb.initWorkflowStatus(
-            WorkflowStatusInternalBuilder.create(wfid).queueName("test-queue").build(), 5);
+            WorkflowStatusInternalBuilder.create(wfid).queueName("test-queue").build(), 5, null);
     assertEquals(WorkflowState.ENQUEUED, result.status());
     var row = DBUtils.getWorkflowRow(dataSource, wfid);
     assertEquals(WorkflowState.ENQUEUED.name(), row.status());
@@ -1545,7 +1696,8 @@ public class SystemDatabaseTest {
     var result =
         sysdb.initWorkflowStatus(
             WorkflowStatusInternalBuilder.create(wfid).queueName("test-queue").delay(delay).build(),
-            5);
+            5,
+            null);
     assertEquals(WorkflowState.DELAYED, result.status());
 
     var row = DBUtils.getWorkflowRow(dataSource, wfid);
@@ -1566,7 +1718,8 @@ public class SystemDatabaseTest {
             .queueName("test-queue")
             .delay(Duration.ofSeconds(60))
             .build(),
-        5);
+        5,
+        null);
 
     long before = System.currentTimeMillis();
     sysdb.setWorkflowDelay(wfid, new WorkflowDelay.Delay(Duration.ofSeconds(30)));
@@ -1585,7 +1738,8 @@ public class SystemDatabaseTest {
             .queueName("test-queue")
             .delay(Duration.ofSeconds(60))
             .build(),
-        5);
+        5,
+        null);
 
     var targetInstant = Instant.now().plusSeconds(120);
     sysdb.setWorkflowDelay(wfid, new WorkflowDelay.DelayUntil(targetInstant));
@@ -1607,7 +1761,7 @@ public class SystemDatabaseTest {
             WorkflowState.CANCELLED)) {
       var wfid = "wf-delay-non-delayed-" + state.name().toLowerCase();
       sysdb.initWorkflowStatus(
-          WorkflowStatusInternalBuilder.create(wfid).queueName("test-queue").build(), 5);
+          WorkflowStatusInternalBuilder.create(wfid).queueName("test-queue").build(), 5, null);
       DBUtils.setWorkflowState(dataSource, wfid, state.name());
 
       sysdb.setWorkflowDelay(wfid, targetDelay);
@@ -1625,7 +1779,8 @@ public class SystemDatabaseTest {
             .queueName("test-queue")
             .delay(Duration.ofSeconds(60))
             .build(),
-        5);
+        5,
+        null);
 
     sysdb.setWorkflowDelay(wfid, new WorkflowDelay.DelayUntil(Instant.now().minusSeconds(5)));
     sysdb.transitionDelayedWorkflows();
@@ -1641,7 +1796,8 @@ public class SystemDatabaseTest {
             .queueName("test-queue")
             .delay(Duration.ofSeconds(60))
             .build(),
-        5);
+        5,
+        null);
 
     sysdb.setWorkflowDelay(wfid, new WorkflowDelay.DelayUntil(Instant.now().plusSeconds(60)));
     sysdb.transitionDelayedWorkflows();
@@ -1660,7 +1816,8 @@ public class SystemDatabaseTest {
               .queueName("test-queue")
               .delay(Duration.ofSeconds(60))
               .build(),
-          5);
+          5,
+          null);
     }
 
     sysdb.setWorkflowDelay(pastWfid, new WorkflowDelay.DelayUntil(Instant.now().minusSeconds(5)));
@@ -1682,7 +1839,7 @@ public class SystemDatabaseTest {
     // is told to poll for the outcome and its upsert is rolled back.
     var wfid = "wf-conflict-pending";
     var first = WorkflowStatusInternalBuilder.create(wfid).executorId("executor-1").build();
-    sysdb.initWorkflowStatus(first, 5);
+    sysdb.initWorkflowStatus(first, 5, null);
 
     var row = DBUtils.getWorkflowRow(dataSource, wfid);
     assertEquals(WorkflowState.PENDING.name(), row.status());
@@ -1690,7 +1847,7 @@ public class SystemDatabaseTest {
     assertEquals(1L, row.recoveryAttempts()); // PENDING starts at 1
 
     var second = WorkflowStatusInternalBuilder.create(wfid).executorId("executor-2").build();
-    assertFalse(sysdb.initWorkflowStatus(second, 5).shouldExecuteOnThisExecutor());
+    assertFalse(sysdb.initWorkflowStatus(second, 5, null).shouldExecuteOnThisExecutor());
 
     row = DBUtils.getWorkflowRow(dataSource, wfid);
     assertEquals(1L, row.recoveryAttempts()); // no dispatch counted: only the claim does that
@@ -1706,7 +1863,7 @@ public class SystemDatabaseTest {
             .queueName("myqueue")
             .executorId("executor-1")
             .build();
-    sysdb.initWorkflowStatus(first, 5);
+    sysdb.initWorkflowStatus(first, 5, null);
 
     var row = DBUtils.getWorkflowRow(dataSource, wfid);
     assertEquals(WorkflowState.ENQUEUED.name(), row.status());
@@ -1719,7 +1876,7 @@ public class SystemDatabaseTest {
             .queueName("myqueue")
             .executorId("executor-2")
             .build();
-    sysdb.initWorkflowStatus(second, 5);
+    sysdb.initWorkflowStatus(second, 5, null);
 
     row = DBUtils.getWorkflowRow(dataSource, wfid);
     assertEquals(0L, row.recoveryAttempts()); // preserved — existing status was ENQUEUED
@@ -1736,7 +1893,7 @@ public class SystemDatabaseTest {
             .delay(Duration.ofHours(1))
             .executorId("executor-1")
             .build();
-    sysdb.initWorkflowStatus(first, 5);
+    sysdb.initWorkflowStatus(first, 5, null);
 
     var row = DBUtils.getWorkflowRow(dataSource, wfid);
     assertEquals(WorkflowState.DELAYED.name(), row.status());
@@ -1750,7 +1907,7 @@ public class SystemDatabaseTest {
             .delay(Duration.ofHours(1))
             .executorId("executor-2")
             .build();
-    sysdb.initWorkflowStatus(second, 5);
+    sysdb.initWorkflowStatus(second, 5, null);
 
     row = DBUtils.getWorkflowRow(dataSource, wfid);
     assertEquals(0L, row.recoveryAttempts()); // preserved — existing status was DELAYED
@@ -1763,7 +1920,7 @@ public class SystemDatabaseTest {
   public void testGetAllEvents() throws Exception {
     var wfId = "get-all-events-wf-1";
     sysdb.initWorkflowStatus(
-        WorkflowStatusInternalBuilder.create(wfId).workflowName("TestWorkflow").build(), 5);
+        WorkflowStatusInternalBuilder.create(wfId).workflowName("TestWorkflow").build(), 5, null);
 
     sysdb.setEvent(wfId, 0, "key1", "value1", false, null, DBTestAccess.takeOwnership(sysdb, wfId));
     sysdb.setEvent(wfId, 1, "key2", 42, false, null, DBTestAccess.takeOwnership(sysdb, wfId));
@@ -1779,7 +1936,7 @@ public class SystemDatabaseTest {
   public void testGetAllEventsEmpty() throws Exception {
     var wfId = "get-all-events-empty-wf-1";
     sysdb.initWorkflowStatus(
-        WorkflowStatusInternalBuilder.create(wfId).workflowName("TestWorkflow").build(), 5);
+        WorkflowStatusInternalBuilder.create(wfId).workflowName("TestWorkflow").build(), 5, null);
 
     var events = sysdb.getAllEvents(wfId);
     assertTrue(events.isEmpty());
@@ -2093,12 +2250,40 @@ public class SystemDatabaseTest {
 
   private DbContext recordingCtx(IsolationRecordingDataSource ds) {
     String schema = SystemDatabase.sanitizeSchema(dbosConfig.databaseSchema());
-    return new DbContext(ds, schema, null, () -> false, null, null, new PollingLimiter(0));
+    return new DbContext(
+        ds,
+        schema,
+        null,
+        () -> false,
+        null,
+        null,
+        new PollingLimiter(0),
+        PgContainer.USE_COCKROACH_DB);
+  }
+
+  /** Whether {@code ds} prepared a statement taking an advisory lock. */
+  private static boolean tookAdvisoryLock(IsolationRecordingDataSource ds) {
+    return ds.preparedSql.stream().anyMatch(sql -> sql.contains("pg_try_advisory_xact_lock"));
+  }
+
+  /**
+   * Asserts the claim recorded on {@code ds} spent a shared budget as this database requires: under
+   * an advisory claim lock at READ COMMITTED on PostgreSQL, or at SERIALIZABLE on CockroachDB,
+   * which has no advisory locks to rely on.
+   */
+  private static void assertSharedBudgetClaim(IsolationRecordingDataSource ds) {
+    if (PgContainer.USE_COCKROACH_DB) {
+      assertEquals(Connection.TRANSACTION_SERIALIZABLE, ds.lastIsolationLevel);
+      assertFalse(tookAdvisoryLock(ds), "CockroachDB has no advisory locks");
+    } else {
+      assertEquals(Connection.TRANSACTION_READ_COMMITTED, ds.lastIsolationLevel);
+      assertTrue(tookAdvisoryLock(ds), "a claim spending a shared budget must take the claim lock");
+    }
   }
 
   @Test
   public void testWorkerConcurrencyOnlyUsesReadCommitted() throws SQLException {
-    // workerConcurrency only → local in-memory tracking, no global state → READ COMMITTED
+    // workerConcurrency only → local in-memory tracking, no global state → READ COMMITTED, no lock
     Queue queue = new Queue("iso-wc").withWorkerConcurrency(2);
     var ds = new IsolationRecordingDataSource(dataSource);
 
@@ -2107,21 +2292,33 @@ public class SystemDatabaseTest {
     assertEquals(
         Connection.TRANSACTION_READ_COMMITTED,
         ds.lastIsolationLevel,
-        "workerConcurrency-only queue must not escalate to REPEATABLE READ");
+        "workerConcurrency-only queue must not escalate");
+    assertFalse(tookAdvisoryLock(ds), "a worker-scoped budget is not shared, so it takes no lock");
   }
 
   @Test
-  public void testGlobalConcurrencyUsesRepeatableRead() throws SQLException {
-    // concurrency (global) → needs a consistent snapshot across workers → REPEATABLE READ
+  public void testFullWorkerTakesNoClaimLock() throws SQLException {
+    // A worker with no room returns before opening a transaction, so it never holds a claim lock
+    // a peer with room could use.
+    Queue queue = new Queue("iso-full-worker").withConcurrency(3).withWorkerConcurrency(1);
+    var ds = new IsolationRecordingDataSource(dataSource);
+
+    var result =
+        QueuesDAO.startQueuedWorkflows(
+            recordingCtx(ds), queue, "exec", "v1", null, 1, 0, "test-claim");
+
+    assertEquals(DequeueResult.StopReason.WORKER_CONCURRENCY, result.stopReason());
+    assertTrue(ds.preparedSql.isEmpty(), "no statement may run: " + ds.preparedSql);
+  }
+
+  @Test
+  public void testGlobalConcurrencyTakesTheClaimLock() throws SQLException {
     Queue queue = new Queue("iso-gc").withConcurrency(3);
     var ds = new IsolationRecordingDataSource(dataSource);
 
     QueuesDAO.startQueuedWorkflows(recordingCtx(ds), queue, "exec", "v1", null, 0, 0, "test-claim");
 
-    assertEquals(
-        Connection.TRANSACTION_REPEATABLE_READ,
-        ds.lastIsolationLevel,
-        "global-concurrency queue must use REPEATABLE READ");
+    assertSharedBudgetClaim(ds);
   }
 
   /** A queue partitioned by its limits, which only the full constructor can express. */
@@ -2150,44 +2347,33 @@ public class SystemDatabaseTest {
     ds.lastIsolationLevel = Connection.TRANSACTION_NONE;
 
     QueuesDAO.startQueuedPartitionedWorkflows(
-        recordingCtx(ds), queue, "exec", "v1", 1, 1, "test-claim");
+        recordingCtx(ds), queue, "exec", "v1", 1, 1, 1, "test-claim");
 
     assertEquals(Connection.TRANSACTION_READ_COMMITTED, ds.lastIsolationLevel);
   }
 
   @Test
-  public void testQueueWideBudgetInAPartitionUsesSerializable() throws SQLException {
-    // A queue-wide budget spent one partition at a time is a write skew: each partition's sweep
-    // reads the same budget and claims against its own snapshot, so together they overshoot it.
-    // REPEATABLE READ does not rule that out; only serializability does. Without a partition
-    // there is nothing to skew across, which the two tests above cover at their own levels.
+  public void testQueueWideBudgetInAPartitionTakesTheClaimLock() throws SQLException {
+    // A queue-wide budget spent one partition at a time is shared across partitions, so the claim
+    // lock spans the whole queue; QueueClaimLockTest checks which lock each scope takes.
     Queue queue = partitionedQueue("iso-partition-gc", 3, 1);
     var ds = new IsolationRecordingDataSource(dataSource);
 
     QueuesDAO.startQueuedWorkflows(
         recordingCtx(ds), queue, "exec", "v1", "key-a", 0, 0, "test-claim");
 
-    assertEquals(
-        Connection.TRANSACTION_SERIALIZABLE,
-        ds.lastIsolationLevel,
-        "a queue-wide budget claimed within one partition must use SERIALIZABLE");
+    assertSharedBudgetClaim(ds);
   }
 
   @Test
-  public void testPartitionLimitAloneUsesRepeatableRead() throws SQLException {
-    // A per-partition budget is counted within the partition being swept, so the sweeps do not
-    // share it and a consistent snapshot is enough. This pins the boundary: the escalation above
-    // must follow the queue-wide budget, not the presence of a partition key.
+  public void testPartitionLimitAloneTakesTheClaimLock() throws SQLException {
     Queue queue = partitionedQueue("iso-partition-only", null, 2);
     var ds = new IsolationRecordingDataSource(dataSource);
 
     QueuesDAO.startQueuedWorkflows(
         recordingCtx(ds), queue, "exec", "v1", "key-a", 0, 0, "test-claim");
 
-    assertEquals(
-        Connection.TRANSACTION_REPEATABLE_READ,
-        ds.lastIsolationLevel,
-        "a partition-scoped budget must not escalate to SERIALIZABLE");
+    assertSharedBudgetClaim(ds);
   }
 
   @Test
@@ -2232,7 +2418,8 @@ public class SystemDatabaseTest {
               .priority(i + 1)
               .appVersion("v1")
               .build(),
-          5);
+          5,
+          null);
     }
 
     String schema = SystemDatabase.sanitizeSchema(dbosConfig.databaseSchema());
@@ -2320,16 +2507,13 @@ public class SystemDatabaseTest {
   }
 
   @Test
-  public void testRateLimitUsesRepeatableRead() throws SQLException {
-    // rateLimit → count must be consistent across concurrent dequeue attempts → REPEATABLE READ
+  public void testRateLimitTakesTheClaimLock() throws SQLException {
+    // A rate limit is a budget every executor spends, like a concurrency limit.
     Queue queue = new Queue("iso-rl").withRateLimit(5, Duration.ofSeconds(1));
     var ds = new IsolationRecordingDataSource(dataSource);
 
     QueuesDAO.startQueuedWorkflows(recordingCtx(ds), queue, "exec", "v1", null, 0, 0, "test-claim");
 
-    assertEquals(
-        Connection.TRANSACTION_REPEATABLE_READ,
-        ds.lastIsolationLevel,
-        "rate-limited queue must use REPEATABLE READ");
+    assertSharedBudgetClaim(ds);
   }
 }

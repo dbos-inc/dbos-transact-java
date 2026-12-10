@@ -51,7 +51,9 @@ class ListenNotifySourceTest {
     dbosConfig = pgContainer.dbosConfig();
     MigrationManager.runMigrations(dbosConfig);
     dataSource = pgContainer.dataSource();
-    ctx = new DbContext(dataSource, "dbos", null, () -> false, null, null, new PollingLimiter(0));
+    ctx =
+        new DbContext(
+            dataSource, "dbos", null, () -> false, null, null, new PollingLimiter(0), false);
   }
 
   @Test
@@ -103,7 +105,7 @@ class ListenNotifySourceTest {
       try (var sysdb = SystemDatabase.create(config, null, config.appName())) {
         sysdb.start();
         sysdb.initWorkflowStatus(
-            WorkflowStatusInternalBuilder.create("wf-no-listen-notify").build(), 5);
+            WorkflowStatusInternalBuilder.create("wf-no-listen-notify").build(), 5, null);
         sysdb.writeStreamFromWorkflow(
             "wf-no-listen-notify",
             1,
@@ -153,7 +155,7 @@ class ListenNotifySourceTest {
     try (var sysdb = SystemDatabase.create(config, null, config.appName())) {
       sysdb.start();
       // setEvent records a step against the writing workflow, so it has to exist.
-      sysdb.initWorkflowStatus(WorkflowStatusInternalBuilder.create("wf1").build(), 5);
+      sysdb.initWorkflowStatus(WorkflowStatusInternalBuilder.create("wf1").build(), 5, null);
 
       var waiting = new CountDownLatch(1);
       var result = new CompletableFuture<Object>();

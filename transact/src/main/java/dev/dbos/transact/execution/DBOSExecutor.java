@@ -8,9 +8,6 @@ import dev.dbos.transact.StartWorkflowOptions;
 import dev.dbos.transact.admin.AdminServer;
 import dev.dbos.transact.conductor.ConductorConnection;
 import dev.dbos.transact.conductor.ConductorOptions;
-import dev.dbos.transact.conductor.ConductorProvider;
-import dev.dbos.transact.conductor.ConductorProviders;
-import dev.dbos.transact.conductor.WorkflowFork;
 import dev.dbos.transact.config.DBOSConfig;
 import dev.dbos.transact.context.DBOSContext;
 import dev.dbos.transact.context.DBOSContextHolder;
@@ -34,13 +31,22 @@ import dev.dbos.transact.exceptions.DBOSUnexpectedStepException;
 import dev.dbos.transact.exceptions.DBOSWorkflowCancelledException;
 import dev.dbos.transact.exceptions.DBOSWorkflowExecutionConflictException;
 import dev.dbos.transact.exceptions.DBOSWorkflowFunctionNotFoundException;
+import dev.dbos.transact.exceptions.DBOSWorkflowIdInUseException;
+import dev.dbos.transact.exceptions.DBOSWorkflowSuspendedException;
 import dev.dbos.transact.internal.AppVersionComputer;
+import dev.dbos.transact.internal.DBOSEnterpriseEngine;
+import dev.dbos.transact.internal.EnterpriseProviders;
+import dev.dbos.transact.internal.Entitlements;
 import dev.dbos.transact.internal.StepCheckpointStore;
 import dev.dbos.transact.internal.Validation;
 import dev.dbos.transact.internal.WorkflowRegistry;
 import dev.dbos.transact.json.DBOSSerializer;
 import dev.dbos.transact.json.JsonUtility;
 import dev.dbos.transact.json.SerializationUtil;
+import dev.dbos.transact.spi.EnterpriseProvider;
+import dev.dbos.transact.spi.SuspendBackend;
+import dev.dbos.transact.spi.WorkflowFork;
+import dev.dbos.transact.spi.WorkflowRewind;
 import dev.dbos.transact.workflow.DebounceResult;
 import dev.dbos.transact.workflow.Debouncer.DebounceIds;
 import dev.dbos.transact.workflow.ForkOptions;
@@ -80,11 +86,13 @@ import java.util.Collection;
 import java.util.Collections;
 import java.util.IdentityHashMap;
 import java.util.Iterator;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import java.util.TreeMap;
 import java.util.UUID;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
@@ -193,7 +201,9 @@ public class DBOSExecutor implements AutoCloseable {
   private SchedulerService schedulerService;
   private AdminServer adminServer;
   private final @Nullable ConductorOptions conductorOptions;
-  private @Nullable ConductorProvider conductorProvider;
+  private @Nullable EnterpriseProvider enterpriseProvider;
+  private @Nullable SuspendBackend suspendBackend;
+  private final AtomicBoolean suspendPassRunning = new AtomicBoolean();
   private ConductorConnection conductor;
   private ExecutorService executorService;
   private ScheduledExecutorService timeoutScheduler;
@@ -203,6 +213,9 @@ public class DBOSExecutor implements AutoCloseable {
   // How often the system database's identity is read again; see
   // SystemDatabase.refreshDatabaseIdentity.
   private static final Duration DATABASE_IDENTITY_REFRESH = Duration.ofMinutes(1);
+
+  /** How often each process with suspend mode on looks for SUSPENDED workflows that are due. */
+  private static final Duration SUSPENDED_TRANSITION_INTERVAL = Duration.ofSeconds(1);
 
   public DBOSExecutor(DBOSConfig config) {
     this.config = config;
@@ -245,12 +258,23 @@ public class DBOSExecutor implements AutoCloseable {
       logger.warn(msg);
     }
 
-    // Found before anything is started, so a missing provider fails launch cleanly. An
-    // application that will not connect, including one on DBOS Cloud without Conductor settings,
-    // needs no provider.
+    // Every Transact Enterprise feature needs Conductor to report the organization entitled to it.
+    // Checked before anything is started, so a refusal fails launch cleanly.
+    Entitlements.require(
+        Entitlements.enabledFeatures(config),
+        config.transactEnterpriseKey(),
+        config.conductorKey(),
+        config.conductorDomain(),
+        dbosCloud);
+
+    // Found before anything is started, so a missing provider fails launch cleanly. One provider
+    // builds every enterprise feature. An application that uses none, including one on DBOS Cloud
+    // without Conductor settings, needs no provider.
     conductorOptions = conductorOptions(config, dbosCloud);
     if (conductorOptions != null) {
-      conductorProvider = ConductorProviders.load();
+      enterpriseProvider = EnterpriseProviders.load(EnterpriseProviders.CONDUCTOR);
+    } else if (config.suspendMode()) {
+      enterpriseProvider = EnterpriseProviders.load(Entitlements.SUSPEND_WORKFLOWS.description());
     }
 
     if (!dbosCloud) {
@@ -335,9 +359,18 @@ public class DBOSExecutor implements AutoCloseable {
 
       systemDatabase = SystemDatabase.create(config, this.executorId, this.appName);
       systemDatabase.start();
-      // The provider is another artifact's code, so build its client before anything else starts:
-      // if it throws, launch fails with no queue, scheduler or listener running.
-      conductor = createConductor();
+      // The provider is another artifact's code, so build what it provides before anything else
+      // starts: if one throws, launch fails with no queue, scheduler or listener running. It was
+      // loaded only if some feature needs it.
+      if (enterpriseProvider != null) {
+        var engine = new DBOSEnterpriseEngine(this, systemDatabase);
+        if (conductorOptions != null) {
+          conductor = enterpriseProvider.createConductor(engine, conductorOptions);
+        }
+        if (config.suspendMode()) {
+          suspendBackend = enterpriseProvider.createSuspendBackend(engine);
+        }
+      }
       // Handed to the executor service: a refresh waits for a pool connection, and this scheduler
       // also fires workflow timeouts.
       timeoutScheduler.scheduleWithFixedDelay(
@@ -365,15 +398,26 @@ public class DBOSExecutor implements AutoCloseable {
       if (dbosCloud || config.conductorKey() != null) {
         logger.debug("Skipping executor self recovery: recovery is managed by Conductor");
       } else {
-        recoverPendingWorkflows(List.of(executorId()));
+        recoverPendingWorkflows(List.of(executorId()), appVersion);
       }
 
       queueService = new QueueService(this, systemDatabase);
       queueService.start(queueMap.values(), config.listenQueues());
 
+      if (suspendBackend != null) {
+        // Handed to the executor service, as the identity refresh is: the pass waits for a pool
+        // connection, and this scheduler also fires workflow timeouts.
+        timeoutScheduler.scheduleWithFixedDelay(
+            () -> executorService.submit(this::transitionSuspendedWorkflows),
+            SUSPENDED_TRANSITION_INTERVAL.toMillis(),
+            SUSPENDED_TRANSITION_INTERVAL.toMillis(),
+            TimeUnit.MILLISECONDS);
+      }
+
       var schedulerPollingInterval =
           Objects.requireNonNullElseGet(
-              config.schedulerPollingInterval(), () -> Duration.ofSeconds(30));
+              config.schedulerPollingInterval(),
+              () -> DBOSConfig.DEFAULT_SCHEDULER_POLLING_INTERVAL);
       schedulerService = new SchedulerService(this, systemDatabase, schedulerPollingInterval);
       schedulerService.start();
 
@@ -403,14 +447,6 @@ public class DBOSExecutor implements AutoCloseable {
     }
   }
 
-  private @Nullable ConductorConnection createConductor() {
-    if (conductorProvider == null || conductorOptions == null) {
-      return null;
-    }
-    return conductorProvider.create(
-        new DBOSConductorEngine(this, systemDatabase), conductorOptions);
-  }
-
   /**
    * The options to connect to Conductor with, or null to not connect. On DBOS Cloud they come from
    * the environment, and the application connects only when the platform sets all three of
@@ -437,19 +473,16 @@ public class DBOSExecutor implements AutoCloseable {
     if (conductorKey == null) {
       return null;
     }
-    String domain = config.conductorDomain();
-    if (domain != null && domain.trim().isEmpty()) {
-      domain = null;
-    }
-    return new ConductorOptions(conductorKey, null, domain, config.conductorMetadataOnlyMode());
+    return new ConductorOptions(
+        conductorKey, null, config.conductorDomain(), config.conductorMetadataOnlyMode());
   }
 
   @Nullable ConductorOptions conductorOptions() {
     return conductorOptions;
   }
 
-  @Nullable ConductorProvider conductorProvider() {
-    return conductorProvider;
+  @Nullable EnterpriseProvider enterpriseProvider() {
+    return enterpriseProvider;
   }
 
   @Override
@@ -457,40 +490,85 @@ public class DBOSExecutor implements AutoCloseable {
     if (isRunning.compareAndSet(true, false)) {
       logger.info("DBOS Executor stopping");
 
-      if (adminServer != null) {
-        adminServer.stop();
-        adminServer = null;
+      // Every step runs even when an earlier one throws, so one component that fails to stop
+      // leaves none of the others running. The first failure is thrown at the end, with the rest
+      // attached to it.
+      var failures = new ArrayList<Throwable>();
+
+      var admin = adminServer;
+      adminServer = null;
+      if (admin != null) {
+        closeStep(failures, admin::stop);
       }
 
-      if (conductor != null) {
-        conductor.stop();
-        conductor = null;
+      var conductorConnection = conductor;
+      conductor = null;
+      if (conductorConnection != null) {
+        closeStep(failures, conductorConnection::stop);
       }
 
-      shutdownLifecycleListeners();
+      closeStep(failures, this::shutdownLifecycleListeners);
 
-      if (schedulerService != null) {
-        schedulerService.close();
-      }
+      var scheduler = schedulerService;
       schedulerService = null;
-      if (queueService != null) {
-        queueService.close();
+      if (scheduler != null) {
+        closeStep(failures, scheduler::close);
       }
+      var queues = queueService;
       queueService = null;
-      if (systemDatabase != null) {
-        systemDatabase.close();
+      if (queues != null) {
+        closeStep(failures, queues::close);
       }
+      var sysdb = systemDatabase;
       systemDatabase = null;
+      if (sysdb != null) {
+        closeStep(failures, sysdb::close);
+      }
 
-      timeoutScheduler.shutdownNow();
-      var notRun = executorService.shutdownNow();
-      logger.debug("Shutting down DBOS Executor threadpool. Tasks not run {}", notRun.size());
+      // Both are null when start() failed before creating them.
+      if (timeoutScheduler != null) {
+        closeStep(failures, timeoutScheduler::shutdownNow);
+      }
+      if (executorService != null) {
+        closeStep(
+            failures,
+            () -> {
+              var notRun = executorService.shutdownNow();
+              logger.debug(
+                  "Shutting down DBOS Executor threadpool. Tasks not run {}", notRun.size());
+            });
+      }
 
       this.workflowMap = null;
       this.instanceMap = null;
       this.internalWorkflowMap = null;
 
       logger.debug("DBOS Executor stopped");
+
+      if (!failures.isEmpty()) {
+        var first = failures.get(0);
+        for (var other : failures.subList(1, failures.size())) {
+          if (other != first) {
+            first.addSuppressed(other);
+          }
+        }
+        if (first instanceof RuntimeException e) {
+          throw e;
+        }
+        if (first instanceof Error e) {
+          throw e;
+        }
+        // A checked exception a listener or the enterprise provider threw undeclared.
+        throw new RuntimeException(first);
+      }
+    }
+  }
+
+  private static void closeStep(List<Throwable> failures, Runnable step) {
+    try {
+      step.run();
+    } catch (Throwable t) {
+      failures.add(t);
     }
   }
 
@@ -537,6 +615,7 @@ public class DBOSExecutor implements AutoCloseable {
   public Object debounceDelayedWorkflow(
       RegisteredWorkflow workflow,
       String queueName,
+      String qualifiedDeduplicationId,
       String deduplicationId,
       long delayUntilEpochMs,
       Object[] args,
@@ -558,6 +637,7 @@ public class DBOSExecutor implements AutoCloseable {
         workflow.className(),
         workflow.instanceName(),
         queueName,
+        qualifiedDeduplicationId,
         deduplicationId,
         delayUntilEpochMs,
         args,
@@ -996,7 +1076,7 @@ public class DBOSExecutor implements AutoCloseable {
     send(destinationId, message, topic, idempotencyKey, serialization, false);
   }
 
-  public Object recv(String topic, Duration timeout) {
+  public Object recv(String topic, Duration timeout, boolean suspend) {
     DBOSContext ctx = DBOSContextHolder.get();
     if (!ctx.isInWorkflow()) {
       throw new IllegalStateException("DBOS.recv() must be called from a workflow.");
@@ -1007,8 +1087,44 @@ public class DBOSExecutor implements AutoCloseable {
     int stepFunctionId = ctx.getAndIncrementFunctionId();
     int timeoutFunctionId = ctx.getAndIncrementFunctionId();
 
+    if (suspend) {
+      return requireSuspendBackend("recv")
+          .recvSuspend(
+              ctx.getWorkflowId(),
+              stepFunctionId,
+              timeoutFunctionId,
+              topic,
+              timeout,
+              ctx.getOwnerXid());
+    }
     return systemDatabase.recv(
         ctx.getWorkflowId(), stepFunctionId, timeoutFunctionId, topic, timeout, ctx.getOwnerXid());
+  }
+
+  /** Suspend mode, or an error naming the setting that turns it on. */
+  private SuspendBackend requireSuspendBackend(String operation) {
+    if (suspendBackend == null) {
+      throw new IllegalStateException(
+          "%s with suspend requires suspend mode, a Transact Enterprise feature: set suspendMode in"
+                  .formatted(operation)
+              + " the DBOS configuration.");
+    }
+    return suspendBackend;
+  }
+
+  /** One pass of the job that re-enqueues SUSPENDED workflows that are due. */
+  private void transitionSuspendedWorkflows() {
+    // One pass at a time in this process, so a slow one is not stacked on by the next tick.
+    if (!suspendPassRunning.compareAndSet(false, true)) {
+      return;
+    }
+    try {
+      Objects.requireNonNull(suspendBackend).transitionSuspendedWorkflows();
+    } catch (RuntimeException e) {
+      logger.warn("Re-enqueuing suspended workflows failed; the next pass retries", e);
+    } finally {
+      suspendPassRunning.set(false);
+    }
   }
 
   public void setEvent(String key, Object value, SerializationStrategy serialization) {
@@ -1060,16 +1176,42 @@ public class DBOSExecutor implements AutoCloseable {
         () -> systemDatabase.getAllEvents(workflowId), "DBOS.getAllEvents", null);
   }
 
-  public void sleep(Duration duration) {
+  public void sleep(Duration duration, boolean suspend) {
     DBOSContext context = DBOSContextHolder.get();
 
     if (context.getWorkflowId() == null) {
       throw new IllegalStateException("sleep() must be called from within a workflow");
     }
+    if (suspend && context.isInStep()) {
+      throw new IllegalStateException("sleep() with suspend must not be called from within a step");
+    }
     // Before the step id is taken, so a refused sleep moves no counter. A duration that fits but
     // carries the wake time past the largest instant is refused inside the step, and recorded.
     if (Validation.nullableExceedsMillis(Objects.requireNonNull(duration))) {
       throw new IllegalArgumentException(Validation.exceedsMillis("sleep duration"));
+    }
+
+    if (suspend) {
+      var remaining =
+          requireSuspendBackend("sleep")
+              .sleepSuspend(
+                  context.getWorkflowId(),
+                  context.getAndIncrementFunctionId(),
+                  duration,
+                  context.getOwnerXid());
+      // What suspending left over: a short sleep stays in the thread, and a replay of a suspended
+      // one
+      // finds its time already up.
+      if (!remaining.isNegative() && !remaining.isZero()) {
+        try {
+          Thread.sleep(remaining.toMillis());
+        } catch (InterruptedException e) {
+          Thread.currentThread().interrupt();
+          throw new RuntimeException(
+              "Sleep was interrupted for workflow " + context.getWorkflowId(), e);
+        }
+      }
+      return;
     }
 
     systemDatabase.sleep(
@@ -1081,9 +1223,11 @@ public class DBOSExecutor implements AutoCloseable {
 
   public void cancelWorkflows(List<String> workflowIds, boolean cancelChildren) {
     Objects.requireNonNull(workflowIds);
+    var callerWorkflowId = DBOSContextHolder.get().getWorkflowId();
 
     this.runDbosFunctionAsStep(
         () -> {
+          refuseSelfTarget(callerWorkflowId, workflowIds, "cancel");
           logger.info(
               "Cancelling workflow(s) {}{}",
               workflowIds,
@@ -1097,8 +1241,10 @@ public class DBOSExecutor implements AutoCloseable {
 
   public void deleteWorkflows(List<String> workflowIds, boolean deleteChildren) {
     Objects.requireNonNull(workflowIds);
+    var callerWorkflowId = DBOSContextHolder.get().getWorkflowId();
     this.runDbosFunctionAsStep(
         () -> {
+          refuseSelfTarget(callerWorkflowId, workflowIds, "delete");
           logger.info(
               "Deleting workflow(s) {}{}",
               workflowIds,
@@ -1116,20 +1262,43 @@ public class DBOSExecutor implements AutoCloseable {
   }
 
   public List<WorkflowHandle<Object, Exception>> resumeWorkflows(
-      List<String> workflowIds, String queueName) {
+      List<String> workflowIds, @Nullable String queueName, @Nullable String queuePartitionKey) {
     Objects.requireNonNull(workflowIds);
+    var callerWorkflowId = DBOSContextHolder.get().getWorkflowId();
 
     // Execute the resume operation as a workflow step
     this.runDbosFunctionAsStep(
         () -> {
+          refuseSelfTarget(callerWorkflowId, workflowIds, "resume");
+          validateRequeue(queueName, queuePartitionKey);
           logger.info("Resuming workflow(s) {}", workflowIds);
-          systemDatabase.resumeWorkflows(workflowIds, queueName);
+          systemDatabase.resumeWorkflows(workflowIds, queueName, queuePartitionKey);
           return null; // void
         },
         "DBOS.resumeWorkflow",
         null);
 
     return workflowIds.stream().map(this::retrieveWorkflow).toList();
+  }
+
+  /**
+   * Refuses a cancel, resume or delete that names the workflow making the call, from its own body
+   * or from one of its steps, before anything is written. Each clears or removes the caller's own
+   * row, so the ownership check on the caller's next checkpoint would fail: a self-cancel would
+   * record no step, a self-delete would leave the workflow running with no row, and a self-resume
+   * would re-dispatch the workflow again and again. A workflow that wants to stop returns or throws
+   * instead.
+   *
+   * <p>It runs inside the call's step, so from a workflow body the refusal is recorded as that
+   * step's error and a replay throws it again; from a step body, where the call takes no step of
+   * its own, it is thrown into that step.
+   */
+  private static void refuseSelfTarget(
+      @Nullable String callerWorkflowId, Collection<String> targets, String action) {
+    if (callerWorkflowId != null && targets.contains(callerWorkflowId)) {
+      throw new IllegalArgumentException(
+          "workflow %s cannot %s itself".formatted(callerWorkflowId, action));
+    }
   }
 
   public void updateWorkflowAttributes(String workflowId, Map<String, Object> attributes) {
@@ -1217,7 +1386,7 @@ public class DBOSExecutor implements AutoCloseable {
             () -> {
               logger.info("Forking workflow:{} from step:{} ", workflowId, startStep);
 
-              validateQueue(options.queueName(), options.queuePartitionKey());
+              validateRequeue(options.queueName(), options.queuePartitionKey());
 
               return systemDatabase.forkWorkflow(workflowId, startStep, options);
             },
@@ -1235,36 +1404,61 @@ public class DBOSExecutor implements AutoCloseable {
     // Only Conductor forks a batch, never from inside a workflow, so this is not run as a step.
     logger.info("Forking {} workflow(s)", forks.size());
 
-    validateQueue(queueName, queuePartitionKey);
+    validateRequeue(queueName, queuePartitionKey);
 
     systemDatabase.forkWorkflows(forks, applicationVersion, queueName, queuePartitionKey);
   }
 
-  public <T, E extends Exception> WorkflowHandle<T, E> rewindWorkflow(
-      String workflowId, int startStep, RewindOptions options) {
-    Objects.requireNonNull(workflowId);
+  /**
+   * Rewinds each workflow from its own start step, all or nothing in the system database. A
+   * workflow listed twice is rewound once, from its first listing's step. Called from a workflow,
+   * the rewind is the {@code DBOS.rewindWorkflow} step.
+   */
+  public void rewindWorkflows(List<WorkflowRewind> rewinds, RewindOptions options) {
+    Objects.requireNonNull(rewinds, "rewinds must not be null");
     Objects.requireNonNull(options);
+    if (rewinds.isEmpty()) {
+      return;
+    }
+    // A second listing would fail the batch, as the workflow's status is no longer the one read
+    // for it. Sorting by ID makes concurrent batches lock their rows in the same order, so they
+    // can't deadlock each other.
+    var byId = new TreeMap<String, WorkflowRewind>();
+    for (var rewind : rewinds) {
+      byId.putIfAbsent(rewind.workflowId(), rewind);
+    }
+    var targets = List.copyOf(byId.values());
 
     this.runDbosFunctionAsStep(
         () -> {
-          logger.info("Rewinding workflow: {} to step: {}", workflowId, startStep);
+          if (targets.size() == 1) {
+            logger.info(
+                "Rewinding workflow: {} to step: {}",
+                targets.get(0).workflowId(),
+                targets.get(0).startStep());
+          } else {
+            logger.info("Rewinding {} workflows", targets.size());
+          }
 
-          validateQueue(options.queueName(), options.queuePartitionKey());
+          validateRequeue(options.queueName(), options.queuePartitionKey());
 
           // The step factories' checkpoints go first and the system database last. If a delete
-          // fails, the workflow keeps its terminal status and is not re-enqueued, so nothing runs
-          // against a partly cleared history, and since a delete is idempotent the rewind can
-          // simply be retried. The checks run first so a running workflow keeps its checkpoints.
+          // fails, the workflows keep their terminal status and are not re-enqueued, so nothing
+          // runs against a partly cleared history, and since a delete is idempotent the rewind can
+          // simply be retried. Every workflow is checked before any checkpoint is deleted, so a
+          // running workflow keeps its checkpoints, and a refused batch deletes nothing.
           if (hasStepCheckpointStores()) {
-            systemDatabase.checkRewindable(workflowId, startStep);
-            deleteStepCheckpoints(workflowId, startStep);
+            systemDatabase.checkRewindable(
+                targets.stream().map(WorkflowRewind::workflowId).toList());
+            for (var target : targets) {
+              deleteStepCheckpoints(target.workflowId(), target.startStep());
+            }
           }
-          systemDatabase.rewindWorkflow(workflowId, startStep, options);
+          systemDatabase.rewindWorkflows(targets, options);
           return null; // void
         },
         "DBOS.rewindWorkflow",
         null);
-    return retrieveWorkflow(workflowId);
   }
 
   public <R, E extends Exception> WorkflowHandle<R, E> retrieveWorkflow(String workflowId) {
@@ -1547,6 +1741,16 @@ public class DBOSExecutor implements AutoCloseable {
     return workflowId;
   }
 
+  public List<WorkflowHandle<Object, Exception>> recoverWorkflows(List<String> executorIds) {
+    if (DBOSContextHolder.get().isInWorkflow()) {
+      throw new IllegalStateException(
+          "DBOS.recoverWorkflows cannot be called from within a workflow or step");
+    }
+    return recoverPendingWorkflows(executorIds, null).stream()
+        .map(this::<Object, Exception>retrieveWorkflow)
+        .toList();
+  }
+
   /**
    * The format a schedule's runs are recorded in: the application's own serializer, named
    * explicitly so that no path promotes the workflow's declared one over it. A schedule fires
@@ -1624,6 +1828,11 @@ public class DBOSExecutor implements AutoCloseable {
             // timeout sweep or explicitly, or, if the workflow was resumed, the new run's.
             return awaitWorkflowResult(workflowId, true);
           } catch (ExecutionException e) {
+            if (e.getCause() instanceof DBOSWorkflowSuspendedException) {
+              // The run suspended its workflow and exited. Its outcome comes from the row, once a
+              // send, a timeout or the end of a sleep has the workflow run again.
+              return awaitWorkflowResult(workflowId, true);
+            }
             if (e.getCause() instanceof Exception cause) {
               if (cause instanceof DBOSWorkflowExecutionConflictException) {
                 return awaitWorkflowResult(workflowId, false);
@@ -1696,35 +1905,34 @@ public class DBOSExecutor implements AutoCloseable {
   // AdminServer / Conductor methods
 
   /**
-   * Returns the given executors' abandoned workflows to their queues, and reports which moved.
+   * Returns the given executors' abandoned workflows to their queues, and reports which moved: on
+   * {@code version} only when one is given, on every application version otherwise.
    *
    * <p>Recovery re-enqueues rather than executing in this process, so every recovered workflow
    * starts through the queue's atomic ENQUEUED -> PENDING claim. That handoff admits exactly one
    * runner, which is what makes a duplicate recovery request cost nothing, and it lets the whole
    * fleet share a backlog instead of leaving it to the one executor that found it.
-   *
-   * <p>Workflow IDs rather than handles, because this process may run none of them.
    */
-  public List<String> recoverPendingWorkflows(List<String> executorIds) {
+  public List<String> recoverPendingWorkflows(List<String> executorIds, @Nullable String version) {
     Objects.requireNonNull(executorIds);
 
-    var recovered =
-        systemDatabase.reenqueueForRecovery(executorIds, appVersion, Constants.DBOS_INTERNAL_QUEUE);
-    if (recovered.isEmpty()) {
-      logger.info("No workflows to recover from application version {}", appVersion);
-    } else {
-      logger.info(
-          "Recovering {} workflow(s) from application version {}", recovered.size(), appVersion);
+    var byExecutor =
+        systemDatabase.reenqueueForRecovery(executorIds, version, Constants.DBOS_INTERNAL_QUEUE);
+    var from = version == null ? "" : " from application version " + version;
+    for (var id : new LinkedHashSet<>(executorIds)) {
+      var workflowIds = byExecutor.getOrDefault(id, List.of());
+      if (workflowIds.isEmpty()) {
+        logger.info("No workflows to recover for executor {}{}", id, from);
+      } else {
+        logger.info("Recovering {} workflows for executor {}{}", workflowIds.size(), id, from);
+      }
     }
-    return recovered;
+    return byExecutor.values().stream().flatMap(List::stream).toList();
   }
 
   public void globalTimeout(Instant endTime) {
     var input =
-        new ListWorkflowsInput()
-            .withEndTime(endTime)
-            .withStatus(
-                List.of(WorkflowState.PENDING, WorkflowState.ENQUEUED, WorkflowState.DELAYED));
+        new ListWorkflowsInput().withEndTime(endTime).withStatus(WorkflowState.activeStates());
     for (WorkflowStatus status : systemDatabase.listWorkflows(input)) {
       cancelWorkflows(List.of(status.workflowId()), false);
     }
@@ -1741,7 +1949,7 @@ public class DBOSExecutor implements AutoCloseable {
     if (!ctx.isInWorkflow()) {
       return Objects.requireNonNull(step, "step must not be null").execute();
     }
-    return runStepInternal(step, options, childWorkflowId);
+    return runStepInternal(step, options, childWorkflowId, false);
   }
 
   public <T, E extends Exception> T runDbosFunctionAsStep(
@@ -1760,14 +1968,21 @@ public class DBOSExecutor implements AutoCloseable {
       throw new IllegalArgumentException("DBOS step name must start with DBOS.");
     }
     // DBOS methods are never retried
-    return runStepInternal(step, new StepOptions(stepName), childWorkflowId);
+    // DBOS's own steps record what they throw in the native format, whatever serializer is
+    // configured: a replay must rethrow the exact type the workflow caught, such as a refused
+    // self-cancel's IllegalArgumentException, which a custom serializer need not preserve.
+    // DBOS.getResult is the exception: what it throws is the awaited workflow's own error, which
+    // keeps the configured serializer, as that workflow's outcome does.
+    boolean recordErrorNatively = !"DBOS.getResult".equals(stepName);
+    return runStepInternal(step, new StepOptions(stepName), childWorkflowId, recordErrorNatively);
   }
 
   @SuppressWarnings("unchecked")
   private <T, E extends Exception> T runStepInternal(
       @NonNull ThrowingSupplier<T, E> step,
       @NonNull StepOptions options,
-      @Nullable String childWorkflowId)
+      @Nullable String childWorkflowId,
+      boolean recordErrorNatively)
       throws E {
 
     Objects.requireNonNull(step, "step must not be null");
@@ -1867,26 +2082,60 @@ public class DBOSExecutor implements AutoCloseable {
     // is recorded here its factory's checkpoint is the only record of it.
     boolean recorded = false;
     try {
+      SerializationUtil.SerializedResult serializedOutput = null;
+      if (exception == null) {
+        try {
+          serializedOutput = SerializationUtil.serializeValue(output, null, serializer);
+        } catch (Exception refused) {
+          // A result that can't be recorded could only be replayed as an error, so it is recorded
+          // as one, and the body gets that error now, as every replay will.
+          logger.error(
+              "Cannot serialize the result of step {} in workflow {}: {}. Its refusal is recorded"
+                  + " as the step's error",
+              options.name(),
+              workflowId,
+              SerializationUtil.describeError(refused));
+          exception =
+              new RuntimeException(
+                  "Cannot serialize the result of step %s: %s"
+                      .formatted(options.name(), SerializationUtil.describeError(refused)));
+        }
+      }
       if (exception != null) {
-        logger.debug("executeStep #{} for workflow {} threw {}", stepId, workflowId, exception);
+        // By description: handing the logger the exception calls its getMessage, which may throw.
+        logger.debug(
+            "executeStep #{} for workflow {} threw {}",
+            stepId,
+            workflowId,
+            SerializationUtil.describeError(exception));
 
-        var serializedException = SerializationUtil.serializeError(exception, null, serializer);
+        // DBOS's own steps, except DBOS.getResult, record their errors in the built-in format,
+        // whatever is configured. A transactional step's factory has already applied the same
+        // rule to the error it throws, so this records what its checkpoint holds.
+        var recordedError =
+            SerializationUtil.serializeStepError(
+                exception,
+                recordErrorNatively ? SerializationUtil.NATIVE : null,
+                recordErrorNatively ? null : serializer);
+        logUnrecordableError(
+            "step %s in workflow %s".formatted(options.name(), workflowId),
+            exception,
+            recordedError);
         var stepResult =
             new StepResult(
                 workflowId,
                 stepId,
                 options.name(),
                 null,
-                serializedException.serializedValue(),
+                recordedError.serialized().serializedValue(),
                 childWorkflowId,
-                serializedException.serialization());
+                recordedError.serialized().serialization());
         systemDatabase.recordStepResult(stepResult, startTime, ctx.getOwnerXid());
         recorded = true;
-        throw (E) exception;
+        throw (E) recordedError.error();
       } else {
         logger.debug("executeStep #{} for workflow {} completed {}", stepId, workflowId, output);
 
-        var serializedOutput = SerializationUtil.serializeValue(output, null, serializer);
         var stepResult =
             new StepResult(
                 workflowId,
@@ -2068,9 +2317,9 @@ public class DBOSExecutor implements AutoCloseable {
     String childWorkflowId =
         parent != null ? "%s-%d".formatted(parent.workflowId(), parent.functionId()) : null;
 
+    var next = ctx.takeNextWorkflowId(childWorkflowId);
     var workflowId =
-        Objects.requireNonNullElseGet(
-            ctx.getNextWorkflowId(childWorkflowId), () -> UUID.randomUUID().toString());
+        Objects.requireNonNullElseGet(next.workflowId(), () -> UUID.randomUUID().toString());
 
     var td = ctx.resolveTimeoutAndDeadline();
 
@@ -2079,7 +2328,8 @@ public class DBOSExecutor implements AutoCloseable {
             .withAuthenticatedUser(ctx.resolveNextAuthenticatedUser())
             .withAssumedRole(ctx.resolveNextAssumedRole())
             .withAuthenticatedRoles(ctx.resolveNextAuthenticatedRoles())
-            .withAttributes(ctx.resolveNextAttributes());
+            .withAttributes(ctx.resolveNextAttributes())
+            .withWorkflowIdReusePolicy(next.workflowIdReusePolicy());
     if (workflow.serializationStrategy() != null) {
       options = options.withSerialization(workflow.serializationStrategy().formatName());
     }
@@ -2166,16 +2416,21 @@ public class DBOSExecutor implements AutoCloseable {
             ? ctx.resolveTimeoutAndDeadline()
             : ctx.resolveTimeoutAndDeadline(options.timeout(), options.deadline());
 
+    // An ID given for the call leaves the one set with WorkflowOptions, and its policy, in place.
+    var next =
+        options != null && options.workflowId() != null
+            ? new DBOSContext.NextWorkflowId(options.workflowId(), null)
+            : ctx.takeNextWorkflowId(childWorkflowId);
     var workflowId =
-        Objects.requireNonNullElseGet(
-            options != null ? options.workflowId() : null,
-            () ->
-                Objects.requireNonNullElseGet(
-                    ctx.getNextWorkflowId(childWorkflowId), () -> UUID.randomUUID().toString()));
+        Objects.requireNonNullElseGet(next.workflowId(), () -> UUID.randomUUID().toString());
 
     var execOptions =
         new ExecutionOptions(workflowId)
             .withOptions(options)
+            .withWorkflowIdReusePolicy(
+                options != null && options.workflowIdReusePolicy() != null
+                    ? options.workflowIdReusePolicy()
+                    : next.workflowIdReusePolicy())
             .withTimeout(td.timeout())
             .withDeadline(td.deadline())
             .withAuthenticatedUser(
@@ -2225,12 +2480,13 @@ public class DBOSExecutor implements AutoCloseable {
     // than enqueueing a second workflow.
     var childWorkflowId =
         parent != null ? "%s-%d".formatted(parent.workflowId(), parent.functionId()) : null;
+    // An ID given for the call leaves the one set with WorkflowOptions, and its policy, in place.
+    var next =
+        options.workflowId() != null
+            ? new DBOSContext.NextWorkflowId(options.workflowId(), null)
+            : ctx.takeNextWorkflowId(childWorkflowId);
     var workflowId =
-        Objects.requireNonNullElseGet(
-            options.workflowId(),
-            () ->
-                Objects.requireNonNullElseGet(
-                    ctx.getNextWorkflowId(childWorkflowId), () -> UUID.randomUUID().toString()));
+        Objects.requireNonNullElseGet(next.workflowId(), () -> UUID.randomUUID().toString());
 
     if (parent != null) {
       var childId = recordedChild(parent, options.workflowName(), false);
@@ -2258,7 +2514,11 @@ public class DBOSExecutor implements AutoCloseable {
             .withAuthenticatedRoles(
                 options.authenticatedRoles() != null
                     ? options.authenticatedRoles()
-                    : ctx.resolveNextAuthenticatedRoles());
+                    : ctx.resolveNextAuthenticatedRoles())
+            .withWorkflowIdReusePolicy(
+                options.workflowIdReusePolicy() != null
+                    ? options.workflowIdReusePolicy()
+                    : next.workflowIdReusePolicy());
 
     enqueueWorkflow(
         options.workflowName(),
@@ -2411,6 +2671,35 @@ public class DBOSExecutor implements AutoCloseable {
       findQueue(queueName)
           .orElseThrow(
               () -> new IllegalStateException("Queue %s is not registered".formatted(queueName)));
+    }
+  }
+
+  /**
+   * Validates the queue and partition key a resume, fork or rewind names. Either may be null, which
+   * keeps what the workflow's row has, so only what is named is checked: a named queue must exist,
+   * and a partition key cannot go with a named queue that is not partitioned. A named partitioned
+   * queue needs no key, since the row may have one, and a key without a queue goes to the
+   * workflow's own queue, which only its row says.
+   */
+  private void validateRequeue(@Nullable String queueName, @Nullable String queuePartitionKey) {
+    if (queueName == null) {
+      return;
+    }
+    if (queueName.equals(Constants.DBOS_INTERNAL_QUEUE)) {
+      if (queuePartitionKey != null) {
+        throw new IllegalArgumentException(
+            "DBOS internal queue is not a partitioned queue, but a partition key was provided");
+      }
+      return;
+    }
+    var queue =
+        findQueue(queueName)
+            .orElseThrow(
+                () -> new IllegalArgumentException("queue %s does not exist".formatted(queueName)));
+    if (!queue.isPartitioned() && queuePartitionKey != null) {
+      throw new IllegalArgumentException(
+          "queue %s is not a partitioned queue, but a partition key was provided"
+              .formatted(queueName));
     }
   }
 
@@ -2586,20 +2875,28 @@ public class DBOSExecutor implements AutoCloseable {
               options.claimedAt(),
               options.claimedOwnerXid());
     } else {
-      initResult =
-          persistWorkflow(
-              systemDatabase,
-              workflow.workflowName(),
-              workflow.className(),
-              workflow.instanceName(),
-              maxRetries,
-              args,
-              null,
-              executorId(),
-              appId(),
-              parent,
-              options,
-              null); // applicationName: this executor's own
+      var startTime = System.currentTimeMillis();
+      try {
+        initResult =
+            persistWorkflow(
+                systemDatabase,
+                workflow.workflowName(),
+                workflow.className(),
+                workflow.instanceName(),
+                maxRetries,
+                args,
+                null,
+                executorId(),
+                appId(),
+                parent,
+                options,
+                null); // applicationName: this executor's own
+      } catch (DBOSWorkflowIdInUseException e) {
+        // The parent records the refusal as its step, as it does a refused enqueue, so a replay
+        // throws it again rather than starting the child once the ID is free.
+        recordRefusalAtParent(systemDatabase, parent, workflow.workflowName(), e, startTime);
+        throw e;
+      }
     }
     if (!initResult.shouldExecuteOnThisExecutor()) {
       return retrieveWorkflow(workflowId);
@@ -2686,6 +2983,13 @@ public class DBOSExecutor implements AutoCloseable {
             // may have been cancelled, dead-lettered, completed by a concurrent execution,
             // or handed back to the queue by a resume.
             pendingAdopt = notRecordedWarning;
+          } catch (DBOSWorkflowSuspendedException suspended) {
+            // The workflow suspended itself in the database, and its slot is free: the guard above
+            // has
+            // closed. No outcome is recorded, because the run has none yet. Whoever waits on this
+            // run's future finds the outcome in the row once the workflow has run again.
+            logger.debug("executeWorkflow {} suspended", workflowId);
+            throw suspended;
           } catch (Exception e) {
             Throwable actual = e;
 
@@ -2697,6 +3001,12 @@ public class DBOSExecutor implements AutoCloseable {
               } else {
                 break;
               }
+            }
+
+            if (actual instanceof DBOSWorkflowSuspendedException suspended) {
+              // As above, for a suspend that reached here wrapped by a reflective call.
+              logger.debug("executeWorkflow {} suspended", workflowId);
+              throw suspended;
             }
 
             if (isConflictFor(e, workflowId)) {
@@ -2727,12 +3037,16 @@ public class DBOSExecutor implements AutoCloseable {
               if (persistWorkflowError(workflowId, actual, initResult.serialization(), ownerXid)) {
                 // active is already closed here: try-with-resources closes before catch runs,
                 // so the entry is released before this terminal write becomes durable.
-                logger.error("executeWorkflow {}", workflowId, actual);
+                logger.error("executeWorkflow {}", workflowId, SerializationUtil.loggable(actual));
+                var standIn = standInIfUndeliverable(e, actual);
+                if (standIn != null) {
+                  throw standIn;
+                }
                 throw e;
               }
               // The row was not PENDING: this run no longer owns the workflow's outcome, and
               // the error it computed is not the workflow's error.
-              logger.debug("executeWorkflow {}", workflowId, actual);
+              logger.debug("executeWorkflow {}", workflowId, SerializationUtil.loggable(actual));
               pendingAdopt = notRecordedWarning;
             }
           } finally {
@@ -2818,10 +3132,6 @@ public class DBOSExecutor implements AutoCloseable {
     if (Objects.requireNonNull(options.queueName(), "queueName must not be null").isEmpty()) {
       throw new IllegalArgumentException("queueName cannot be empty");
     }
-    if (options.queuePartitionKey() != null && options.deduplicationId() != null) {
-      throw new IllegalArgumentException(
-          "queuePartitionKey and deduplicationId cannot both be set");
-    }
 
     logger.debug(
         "enqueueWorkflow {}:{}:{}",
@@ -2855,6 +3165,11 @@ public class DBOSExecutor implements AutoCloseable {
       // the collision would let the parent take a path its replay cannot repeat.
       recordRefusalAtParent(systemDatabase, parent, workflowName, e, startTime);
       throw e;
+    } catch (DBOSWorkflowIdInUseException e) {
+      // Recorded for the same reason as a collision: the holder of the ID can go away, and a replay
+      // must not then start the child the first run was refused.
+      recordRefusalAtParent(systemDatabase, parent, workflowName, e, startTime);
+      throw e;
     } catch (DBOSDelayPastLatestInstantException e) {
       // Recorded for the same reason as a collision: whether the delay fits depends on the clock,
       // and a replay must not decide it again against a later one.
@@ -2872,7 +3187,7 @@ public class DBOSExecutor implements AutoCloseable {
     }
   }
 
-  /** Records a child enqueue's refusal as its parent's step, if it has a parent. */
+  /** Records a child start's refusal as its parent's step, if it has a parent. */
   private static void recordRefusalAtParent(
       SystemDatabase systemDatabase,
       @Nullable WorkflowInfo parent,
@@ -2935,11 +3250,13 @@ public class DBOSExecutor implements AutoCloseable {
             applicationName);
     final int retries = maxRetries == null ? Constants.DEFAULT_MAX_RECOVERY_ATTEMPTS : maxRetries;
     if (parentWorkflow == null) {
-      return systemDatabase.initWorkflowStatus(workflowStatusInternal, retries);
+      return systemDatabase.initWorkflowStatus(
+          workflowStatusInternal, retries, options.workflowIdReusePolicy());
     }
     return systemDatabase.initChildWorkflowStatus(
         workflowStatusInternal,
         retries,
+        options.workflowIdReusePolicy(),
         new ChildOf(
             parentWorkflow.workflowId(),
             parentWorkflow.functionId(),
@@ -3020,8 +3337,83 @@ public class DBOSExecutor implements AutoCloseable {
 
   private boolean persistWorkflowError(
       String workflowId, Throwable error, String serialization, String ownerXid) {
-    var serialized = SerializationUtil.serializeError(error, serialization, this.serializer);
+    var serialized =
+        serializeWorkflowError("workflow " + workflowId, error, serialization, this.serializer);
     return systemDatabase.recordWorkflowError(workflowId, serialized.serializedValue(), ownerXid);
+  }
+
+  /**
+   * The stand-in for a recorded workflow error if a run's future can't deliver the exception the
+   * run threw, or null if it can. The future wraps that exception in a {@link
+   * java.util.concurrent.CompletionException}, which reads its message, and a throw there leaves
+   * the future never completed. The stand-in is what the row records and what every later caller
+   * gets.
+   */
+  private static @Nullable RuntimeException standInIfUndeliverable(
+      Exception thrown, Throwable error) {
+    try {
+      thrown.toString();
+      return null;
+    } catch (RuntimeException unreadable) {
+      return SerializationUtil.standIn(error);
+    }
+  }
+
+  /**
+   * Logs that a step's error could not be recorded as it is, if so: by description only, since
+   * handing the logger the error, or a refusal whose cause chain holds it, calls its getMessage,
+   * which may be what failed.
+   */
+  private static void logUnrecordableError(
+      String subject, Throwable error, SerializationUtil.RecordedError recorded) {
+    if (recorded.refusal() == null) {
+      return;
+    }
+    logger.error(
+        "Cannot serialize the error of {} ({}): {}. {}",
+        subject,
+        SerializationUtil.describeError(error),
+        SerializationUtil.describeError(recorded.refusal()),
+        recorded.error() == error
+            ? "It is recorded in the built-in format"
+            : "A stand-in is recorded in its place");
+  }
+
+  /**
+   * Serializes an error for a workflow's row. An error the serializer refuses -- a field it can't
+   * write, a custom serializer that rejects the type, a throwing getMessage -- is recorded as a
+   * plain stand-in naming its class and message, so the row still records an outcome rather than
+   * leaving the workflow to run again. A workflow row's serialization also covers its inputs, so it
+   * has no built-in-format fallback, as a step row has: if the stand-in is refused too, the refusal
+   * propagates.
+   *
+   * @param subject what the error belongs to, for the log
+   */
+  private SerializationUtil.SerializedResult serializeWorkflowError(
+      String subject,
+      Throwable error,
+      @Nullable String serialization,
+      @Nullable DBOSSerializer serializer) {
+    try {
+      return SerializationUtil.serializeError(error, serialization, serializer);
+    } catch (Exception refused) {
+      // Logged by description only: handing the logger the error, or a refusal whose cause chain
+      // holds it, calls its getMessage, which may be what failed.
+      logger.error(
+          "Cannot serialize the error of {} ({}): {}. A stand-in is recorded in its place",
+          subject,
+          SerializationUtil.describeError(error),
+          SerializationUtil.describeError(refused));
+      var standIn = SerializationUtil.standIn(error);
+      try {
+        return SerializationUtil.serializeError(standIn, serialization, serializer);
+      } catch (Exception alsoRefused) {
+        var thrown =
+            alsoRefused instanceof RuntimeException re ? re : new RuntimeException(alsoRefused);
+        thrown.addSuppressed(refused);
+        throw thrown;
+      }
+    }
   }
 
   /**
@@ -3043,7 +3435,8 @@ public class DBOSExecutor implements AutoCloseable {
         SerializationUtil.serializeArgs(
             Objects.requireNonNullElseGet(args, () -> new Object[0]), null, null, this.serializer);
     String serialization = serializedArgs.serialization();
-    var serializedError = SerializationUtil.serializeError(error, serialization, this.serializer);
+    var serializedError =
+        serializeWorkflowError("workflow " + workflowId, error, serialization, this.serializer);
     var initStatus =
         new WorkflowStatusInternal(
             workflowId,
