@@ -78,7 +78,7 @@ public final class DBOSEnterpriseEngine implements EnterpriseEngine {
 
   @Override
   public void deleteWorkflows(List<String> workflowIds, boolean deleteChildren) {
-    systemDatabase.deleteWorkflows(workflowIds, deleteChildren);
+    executor.deleteWorkflows(workflowIds, deleteChildren);
   }
 
   @Override
