@@ -39,4 +39,17 @@ public record DatabaseTime(long epochMs, long nanoTime) {
   public Duration until(Instant instant) {
     return Duration.ofMillis(instant.toEpochMilli() - nowEpochMs());
   }
+
+  /**
+   * {@code duration} in whole milliseconds, rounded up. An exact number of milliseconds is
+   * unchanged, so a stored deadline other SDKs read does not move. A negative duration is left as
+   * {@link Duration#toMillis} records it, which truncates toward zero.
+   */
+  public static long millisRoundedUp(Duration duration) {
+    long millis = duration.toMillis();
+    if (!duration.isNegative() && duration.getNano() % 1_000_000L != 0) {
+      millis = Math.addExact(millis, 1);
+    }
+    return millis;
+  }
 }
