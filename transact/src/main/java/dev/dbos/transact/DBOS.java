@@ -2,6 +2,7 @@ package dev.dbos.transact;
 
 import dev.dbos.transact.config.DBOSConfig;
 import dev.dbos.transact.context.DBOSContext;
+import dev.dbos.transact.database.DatabaseTime;
 import dev.dbos.transact.execution.DBOSExecutor;
 import dev.dbos.transact.execution.DBOSLifecycleListener;
 import dev.dbos.transact.execution.ThrowingRunnable;
@@ -531,7 +532,7 @@ public class DBOS implements AutoCloseable {
       ensureLaunched("sleep").sleep(duration, suspend);
     } else {
       try {
-        Thread.sleep(duration.toMillis());
+        Thread.sleep(DatabaseTime.millisRoundedUp(duration));
       } catch (InterruptedException e) {
         Thread.currentThread().interrupt();
       }

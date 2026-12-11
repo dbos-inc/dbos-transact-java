@@ -926,6 +926,18 @@ public class SystemDatabase implements AutoCloseable {
   public static final String CLOCK_TIMESTAMP_EPOCH_MS =
       "(EXTRACT(epoch FROM clock_timestamp()) * 1000.0)::bigint";
 
+  /**
+   * {@link #CLOCK_TIMESTAMP_EPOCH_MS} rounded up to the next millisecond.
+   *
+   * <p>Casting the clock to bigint rounds it to the nearest millisecond, so a fraction under half a
+   * millisecond is recorded early and a sleep measured from it can end before the time that was
+   * asked for. Rounding up leaves an exact millisecond where it is. The fraction is taken from
+   * microseconds, where a double's error is far smaller than a millisecond, and the result is cast
+   * back to bigint so Postgres and CockroachDB both return an integer.
+   */
+  public static final String CLOCK_TIMESTAMP_EPOCH_MS_ROUNDED_UP =
+      "(((EXTRACT(epoch FROM clock_timestamp()) * 1000000)::bigint + 999) / 1000)::bigint";
+
   public static Instant toInstant(Long epochMs) {
     return epochMs != null ? Instant.ofEpochMilli(epochMs) : null;
   }
@@ -1727,7 +1739,9 @@ public class SystemDatabase implements AutoCloseable {
       return;
     }
     try {
-      Thread.sleep(left.toMillis());
+      // Rounded up. toMillis sleeps 0 when less than a millisecond is left, and the sleep ends
+      // early.
+      Thread.sleep(DatabaseTime.millisRoundedUp(left));
     } catch (InterruptedException e) {
       Thread.currentThread().interrupt();
       throw new RuntimeException("Sleep was interrupted for workflow " + workflowId, e);

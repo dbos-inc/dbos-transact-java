@@ -649,7 +649,10 @@ public class NotificationsDAO {
               first ->
                   first != null
                       ? first
-                      : new DatabaseTime(System.currentTimeMillis(), System.nanoTime()));
+                      // Rounded up, as the database clock a workflow's getEvent is read on is.
+                      // currentTimeMillis cuts the fraction off and the wait can return early.
+                      : new DatabaseTime(
+                          DatabaseTime.epochMilliRoundedUp(Instant.now()), System.nanoTime()));
       deadline =
           new DurableDeadline(
               Instant.ofEpochMilli(StepsDAO.deadlineEpochMs(clock.epochMs(), timeout)), clock);

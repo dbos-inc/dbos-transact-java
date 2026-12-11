@@ -424,12 +424,14 @@ public class StepsDAO {
   }
 
   /**
-   * {@code timeout} from {@code nowEpochMs}, held within the range of epoch milliseconds where the
-   * sum would leave it: a deadline too far out to store never elapses.
+   * {@code timeout} from {@code nowEpochMs}, rounded up to the next millisecond and held within the
+   * range of epoch milliseconds where the sum would leave it: a deadline too far out to store never
+   * elapses. An exact number of milliseconds is unchanged. Cutting the duration down would let a
+   * recv or getEvent return before the timeout that was asked for.
    */
   static long deadlineEpochMs(long nowEpochMs, Duration timeout) {
     try {
-      return Math.addExact(nowEpochMs, timeout.toMillis());
+      return Math.addExact(nowEpochMs, DatabaseTime.millisRoundedUp(timeout));
     } catch (ArithmeticException e) {
       return timeout.isNegative() ? Long.MIN_VALUE : Long.MAX_VALUE;
     }
@@ -496,7 +498,8 @@ public class StepsDAO {
       long endTime;
       if (isSleep) {
         try {
-          endTime = Math.addExact(now, duration.toMillis());
+          // Rounded up, as a recv's deadline is. toMillis would let the sleep end early.
+          endTime = Math.addExact(now, DatabaseTime.millisRoundedUp(duration));
         } catch (ArithmeticException e) {
           // Recording a different wake time would wake the workflow at the wrong time on every
           // replay, so the sleep is refused, and the refusal recorded as the step's outcome.

@@ -13,6 +13,7 @@ import dev.dbos.transact.context.DBOSContext;
 import dev.dbos.transact.context.DBOSContextHolder;
 import dev.dbos.transact.context.WorkflowInfo;
 import dev.dbos.transact.database.ChildOf;
+import dev.dbos.transact.database.DatabaseTime;
 import dev.dbos.transact.database.DebounceCaller;
 import dev.dbos.transact.database.ExternalState;
 import dev.dbos.transact.database.GetEventCaller;
@@ -1204,7 +1205,7 @@ public class DBOSExecutor implements AutoCloseable {
       // finds its time already up.
       if (!remaining.isNegative() && !remaining.isZero()) {
         try {
-          Thread.sleep(remaining.toMillis());
+          Thread.sleep(DatabaseTime.millisRoundedUp(remaining));
         } catch (InterruptedException e) {
           Thread.currentThread().interrupt();
           throw new RuntimeException(

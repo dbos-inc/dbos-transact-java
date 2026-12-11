@@ -757,8 +757,9 @@ public class WorkflowDAO {
    * stops an execution that has lost the workflow before it runs a step or keeps waiting, rather
    * than at the write that follows.
    *
-   * @return the database's clock, read by the same statement, for a step that sets or waits for a
-   *     time on it
+   * @return the database's clock, rounded up to the next millisecond and read by the same
+   *     statement, for a step that sets or waits for a time on it. Rounded up so a sleep or a
+   *     blocking read measured from it does not end before the time that was asked for.
    */
   public static DatabaseTime checkWorkflow(
       Connection conn, String schema, String workflowId, @Nullable String ownerXid)
@@ -767,7 +768,8 @@ public class WorkflowDAO {
         """
         SELECT status, owner_xid, %s AS db_now FROM "%s".workflow_status WHERE workflow_uuid = ?
         """
-            .formatted(SystemDatabase.CLOCK_TIMESTAMP_EPOCH_MS, Objects.requireNonNull(schema));
+            .formatted(
+                SystemDatabase.CLOCK_TIMESTAMP_EPOCH_MS_ROUNDED_UP, Objects.requireNonNull(schema));
     WorkflowState workflowState = null;
     String currentOwner = null;
     DatabaseTime clock = null;
