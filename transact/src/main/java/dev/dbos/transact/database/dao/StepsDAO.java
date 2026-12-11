@@ -498,7 +498,9 @@ public class StepsDAO {
       long endTime;
       if (isSleep) {
         try {
-          // Rounded up, as a recv's deadline is. toMillis would let the sleep end early.
+          // Rounded up once. toMillis records a fractional millisecond short, so the sleep ends
+          // early. An exact millisecond is unchanged. The clock is not rounded as well: the wait
+          // is measured from this same reading, and a second rounding would move the instant.
           endTime = Math.addExact(now, DatabaseTime.millisRoundedUp(duration));
         } catch (ArithmeticException e) {
           // Recording a different wake time would wake the workflow at the wrong time on every

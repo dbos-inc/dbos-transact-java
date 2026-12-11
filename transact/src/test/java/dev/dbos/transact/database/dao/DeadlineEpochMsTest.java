@@ -9,8 +9,9 @@ import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
 /**
- * A durable sleep, a recv and a getEvent record their end as whole milliseconds. Cutting the
- * duration down makes that end early; rounding it up does not, and an exact millisecond stays.
+ * A recv and a getEvent record their deadline as whole milliseconds. Cutting the duration down
+ * makes that deadline early; rounding it up does not, and an exact millisecond stays. A durable
+ * sleep does not use this method: {@code DurableSleepEndTest} covers that path.
  */
 class DeadlineEpochMsTest {
 
